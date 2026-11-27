@@ -531,7 +531,7 @@ export async function exportBilingualPDF(reader: any, button: HTMLButtonElement 
   const doc = getSDTDocument(reader);
   const pages = layout === "side-by-side" && doc && getNativePDFBackend() === "pdfjs"
     ? getReadingTranslationPages(reader, doc) : null;
-  if (fallback || (layout === "side-by-side" && !pages)) {
+  if (fallback || getNativePDFBackend() === "paddleocr" || (layout === "side-by-side" && !pages)) {
     const { exportNativePDFBilingual } = await import("./pdfNativeExport");
     await exportNativePDFBilingual(reader, button, fallback, layout, task);
     return;

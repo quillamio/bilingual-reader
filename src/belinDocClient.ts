@@ -14,14 +14,32 @@ export function belinData(value: any): any {
   }
   return value.data;
 }
-export function signedBelinURL(value: unknown): string {
+export function signedBelinURL(value: unknown, purpose: "upload" | "download" = "upload"): string {
   let url: URL;
   try { url = new URL(String(value)); } catch (_) { throw new Error("BelinDoc 返回无效存储地址。"); }
   const allowed = ["belindoc.com","amazonaws.com","amazonaws.com.cn","aliyuncs.com","myqcloud.com","r2.cloudflarestorage.com"];
-  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443") || !allowed.some(s => url.hostname === s || url.hostname.endsWith("." + s))) {
+  // The service currently returns this CDN for its signed PDF downloads.
+  const allowedDownload = purpose === "download" && url.hostname === "dvsc0lrgzfinw.cloudfront.net";
+  if (url.protocol !== "https:" || url.username || url.password || url.port ||
+      (!allowedDownload && !allowed.some(s => url.hostname === s || url.hostname.endsWith("." + s)))) {
     throw new Error("BelinDoc 返回未经允许的存储地址。");
   }
   return url.href;
+}
+function uploadHeaders(url: string, encodedName: unknown): Record<string, string> {
+  const signed = new URL(url).searchParams.get("X-Amz-SignedHeaders");
+  if (!signed) return {};
+  const headers = signed.toLowerCase().split(";");
+  if (headers.some(header => header !== "host" && header !== "content-disposition")) {
+    throw new Error("BelinDoc 上传授权要求插件不支持的签名请求头。");
+  }
+  if (!headers.includes("content-disposition")) return {};
+  // BelinDoc signs the RFC 5987 filename returned in encodeFileName verbatim.
+  if (typeof encodedName !== "string" || encodedName.length > 512 ||
+      !/^(?:[A-Za-z0-9._~-]|%[A-Fa-f0-9]{2})+$/u.test(encodedName)) {
+    throw new Error("BelinDoc 上传授权缺少有效的编码文件名。");
+  }
+  return { "Content-Disposition": "attachment; filename*=UTF-8''" + encodedName };
 }
 export function belinDownloadURL(sse: unknown, order: string): string {
   if (typeof sse !== "string" || sse.length > 1000000) throw new Error("BelinDoc 下载事件无效。");
@@ -32,7 +50,7 @@ export function belinDownloadURL(sse: unknown, order: string): string {
     let parsed: any;
     try { parsed = JSON.parse(data); } catch (_) { throw new Error("BelinDoc 下载事件解析失败。"); }
     if (parsed.translateOrderNo && parsed.translateOrderNo !== order) throw new Error("BelinDoc 下载任务不匹配。");
-    return signedBelinURL(parsed.url);
+    return signedBelinURL(parsed.url, "download");
   }
   throw new Error("BelinDoc 未返回完成下载事件。");
 }
@@ -72,14 +90,16 @@ export async function translateBelinPDF(request: BelinRequest, source: Uint8Arra
   const sizeLimit = Number(plan?.uploadFileSize);
   if (sizeLimit > 0 && source.length > sizeLimit * 1024 * 1024) throw new Error("文件超过 BelinDoc 账户上传上限。");
   // Never upload the real attachment name or library identity.
-  const fileName = "document.pdf";
+  // A unique synthetic name also identifies an accepted job when the service
+  // creates it without exposing a batch number in the submission response.
+  const fileName = "document-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + ".pdf";
   progress?.("获取上传授权");
   const uploads = await api("translate/batchPresignedUploadUrl",{fileNameList:[fileName]});
   if (!Array.isArray(uploads) || uploads.length !== 1) throw new Error("BelinDoc 上传授权格式异常。");
   const upload = uploads[0], objectKey = objectString(upload.objectKey);
   const url = signedBelinURL(upload.persignedUploadUrl);
   check(); progress?.("上传原始 PDF");
-  await request("PUT",url,{},source.slice().buffer as ArrayBuffer,"text");
+  await request("PUT", url, uploadHeaders(url, upload.encodeFileName), source.slice().buffer as ArrayBuffer, "text");
   check();
   let scan = ocr === "on";
   if (ocr === "auto") {
@@ -95,15 +115,24 @@ export async function translateBelinPDF(request: BelinRequest, source: Uint8Arra
   if (!confirmSubmit({model,coefficient,ocr:scan,freePages:freeTotal !== undefined && freeUsed !== undefined ? Math.max(0,freeTotal-freeUsed):undefined,quota:finite(wallet?.translateQuota)})) return undefined;
   progress?.("提交云端翻译（仅一次）");
   const submitted = await api("translate/batchSubmitTranslateTask",{fileList:[{fileName,fileObjectKey:objectKey,isOcrFile:scan?1:0}],sourceLanguage:"AnyLanguage",targetLanguage:"zh-CN",model,isOcr:scan?1:0,isMath:1});
-  const batchNo = objectString(submitted?.batchNo);
+  const batchNo = typeof submitted?.batchNo === "string" && submitted.batchNo.trim()
+    ? objectString(submitted.batchNo) : undefined;
+  if (!batchNo) progress?.("正在从云端历史定位已提交任务");
   let order = "";
   for (let i=0;i<(options.maxPolls ?? 180);i++) {
     check();
-    const tasks = await api("translate/searchTranslateFileByBatchNo",{batchNo});
-    if (!Array.isArray(tasks) || tasks.length > 1) throw new Error("BelinDoc 返回不匹配的批次任务。");
+    let tasks: any;
+    if (batchNo) {
+      tasks = await api("translate/searchTranslateFileByBatchNo", { batchNo });
+    } else {
+      const history = await api("translate/searchTranslateFilePage", { pageNum: 1, pageSize: 10, sourceFileName: fileName });
+      if (!Array.isArray(history?.records) || history.records.length > 10) throw new Error("BelinDoc 返回无效任务历史。");
+      tasks = history.records.filter((task: any) => task?.sourceFileName === fileName);
+    }
+    if (!Array.isArray(tasks) || tasks.length > 1) throw new Error("BelinDoc 返回不匹配的文档任务。");
     const current = tasks[0];
     if (current) {
-      if (current.batchNo !== batchNo || current.sourceFileName !== fileName) throw new Error("BelinDoc 返回不匹配的文档任务。");
+      if ((batchNo && current.batchNo !== batchNo) || current.sourceFileName !== fileName) throw new Error("BelinDoc 返回不匹配的文档任务。");
       const status = Number(current.status);
       if (status===3) { order=objectString(current.translateOrderNo); break; }
       if (status===4 || status===5) throw new Error("BelinDoc 云端任务失败或取消，请查看服务历史。");

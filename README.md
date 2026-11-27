@@ -167,16 +167,21 @@ AGPL-3.0-or-later。Google / Bing 与其余服务适配器参考并改编自
 构建时通过 `npm run prepare:pdf-font` 获取固定提交的 [Noto Sans CJK SC](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78)（SIL Open Font License 1.1），校验原始 Git blob 哈希，并将字体和许可证随 XPI 打包。导出期间不下载字体，也不上传 PDF。感谢 Noto CJK、[pdf-lib](https://github.com/Hopding/pdf-lib) 及 [@pdf-lib/fontkit](https://github.com/Hopding/fontkit) 项目。字体原始授权见插件内 fonts/OFL-NotoCJK.txt。
 
 ### BelinDoc 云端整篇导出（实验性）
-选择设置中的 BelinDoc 导出服务，填写 [官方开发者中心](https://belindoc.com/docs) API Key 和 getModelList 返回的模型版本。默认仍是本地导出。用户首先确认上传整篇原始 PDF，然后确认模型额度系数和 OCR，再提交一次任务。支持左右对照、上下对照、仅译文。共享官网额度和水印规则，不承诺无限免费；当前本地限制 30 MB。API Key 保存在本地首选项，勿共享配置文件。云端取消不保证停止计费或删除上传文件，失败/超时后先查服务历史。云端输出不能继承本地科学符号校验、跳页、段落缓存或断点。当前仅按官方文档和模拟响应验证，真实账户联调待验收。参考官方文档更新日期 2026-09-04。
+选择设置中的 BelinDoc 导出服务，填写 [官方开发者中心](https://belindoc.com/docs) API Key 和 getModelList 返回的模型版本。默认仍是本地导出。用户首先确认上传整篇原始 PDF，然后确认模型额度系数和 OCR，再提交一次任务。支持左右对照、上下对照、仅译文。共享官网额度和水印规则，不承诺无限免费；当前本地限制 30 MB。API Key 保存在本地首选项，勿共享配置文件。云端取消不保证停止计费或删除上传文件，失败/超时后先查服务历史。云端输出不能继承本地科学符号校验、跳页、段落缓存或断点。提交响应没有批次号时，插件按本次生成的唯一文件名从任务历史找回已接受的任务。整个流程只提交一次。
 
 ### 新增本地与云端后端（实验性）
-详见 [安装、配置及隐私说明](docs/external-backends.md)。BabelDOC/PDF2zh-next 需自行安装并启动本机桥接；Doc2X、Mathpix 为云端解析；SiliconFlow、OpenRouter、Google Cloud 为独立段落翻译服务。Doclingo 官方接口文档待取得，未伪造协议。上述服务不保证免费。
+详见 [安装、配置及隐私说明](docs/external-backends.md)。BabelDOC/PDF2zh-next 需自行安装并启动本机桥接；PaddleOCR、Doc2X、Mathpix 为云端解析；SiliconFlow、OpenRouter、Google Cloud 为独立段落翻译服务。Doclingo 官方接口文档待取得，未伪造协议。上述服务不保证免费。
+
+### PaddleOCR 扫描件解析
+
+在「Zotero 设置 → 中英对照 → 解析和导出设置」选择 PaddleOCR 并填入 AI Studio Access Token。导出服务选「本地生成」，打开普通 PDF 页面视图，选择左右或上下对照并点击打印按钮。默认模型为 PaddleOCR-VL-1.6。插件会先询问是否上传整个 PDF，然后解析页面结构，再使用已配置的翻译引擎生成译文。左右对照使用可验证的 OCR 文字框定位。坐标不可靠时，译文放入续页。详见 [PaddleOCR 官方 API](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html)。
 
 ### 第三方来源补充
+- [zotero-fulltext-pdf-translate](https://github.com/coderirse/zotero-fulltext-pdf-translate)：参考其阅读器外独立运行全文引擎、左右并排和挂回 Zotero 附件的流程。
 - [BabelDOC](https://github.com/funstory-ai/BabelDOC) 与 [PDFMathTranslate-next](https://github.com/PDFMathTranslate/PDFMathTranslate-next)：AGPL-3.0，上游独立 CLI，不随插件分发其 Python 源码或模型权重；桥接按公开 CLI 文档自行实现。
 - [zotero-interlinear](https://github.com/Muanyan-mjq/zotero-interlinear)（AGPL-3.0-or-later）与 [zotero-bilingual-reader](https://github.com/ChanceZhangcr/zotero-bilingual-reader)（MIT）：参考容灾和导出架构，未直接复制其实现。
 - [Bob](https://github.com/ripperhe/Bob) 与 [Easydict](https://github.com/tisfeng/Easydict)：翻译工具设计参考，本批次未复制源码。
-- Doc2X、Mathpix、SiliconFlow、OpenRouter、Google Cloud、BelinDoc：通过公开 API 协议独立实现，不表示获得其专有软件的再分发许可；使用受各服务条款约束。
+- PaddleOCR、Doc2X、Mathpix、SiliconFlow、OpenRouter、Google Cloud、BelinDoc：通过公开 API 协议独立实现，不表示获得其专有软件的再分发许可；使用受各服务条款约束。
 - @pdf-lib/fontkit（MIT）、Noto Sans CJK SC（SIL OFL 1.1）：字体依赖及许可证按构建分发。诊断报告不自动上传。
 
 字体兼容性回归：第8项实测发现 CFF/OTF 子集可提取但在 MuPDF 中无可见中文字形；构建改用同一固定上游提交的 Noto Sans SC TrueType 变体，保留原有中文可见性检查，待 CI 验证。Fontkit 上游 MIT 授权全文已补入 addon/content/licenses/pdf-export-dependencies.txt。

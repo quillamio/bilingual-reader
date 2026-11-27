@@ -7,6 +7,8 @@ Install BabelDOC or PDFMathTranslate-next in a local Python environment. Configu
 Upstream: https://github.com/funstory-ai/BabelDOC and https://github.com/PDFMathTranslate/PDFMathTranslate-next.
 
 ## Cloud parsing
+PaddleOCR uses the official AI Studio asynchronous API and a separate Access Token. It submits the PDF once, polls the existing job and downloads structured JSONL without the token. Page counts must match the source. Physical text bounds are used only when the OCR page viewport matches the original geometry. Other text can flow to a continuation sheet. Provider image links are ignored. [Official API documentation](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html).
+
 Doc2X official v2 preupload, signed PUT and status with v2/v3-2026; Mathpix v3 multipart, status and lines.json with App ID/App Key. Both map text to physical page numbers, not invented paragraph coordinates. PDF.js alignment and continuation rules apply. Mathpix requests improve_mathpix=false, not zero-retention guarantee. Both may charge. Keys stored in Zotero preferences. Docs: https://doc2x.noedgeai.com/help/en/api/doc2x-api-v2-pdf-interface.html and https://docs.mathpix.com/reference/post-v3-pdf.
 
 ## Text

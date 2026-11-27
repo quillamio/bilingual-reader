@@ -3,20 +3,34 @@ import assert from "node:assert/strict";
 import { translateBelinPDF, belinData, belinDownloadURL, signedBelinURL, outputType, checkBelinPDF } from "../src/belinDocClient.ts";
 const bytes = new TextEncoder().encode("%PDF-1.7\nsample\n%%EOF\n");
 const wrap=data=>({code:"200",data});
-function fixture({status=3,confirm=true,malformed=false}={}) {
+function fixture({status=3,confirm=true,malformed=false,missingBatch=false,signed=false,encodedName,duplicate=false}={}) {
   const calls=[];
+  let fileName;
   const request=async(method,url,headers,body,type)=>{
     calls.push({method,url,headers,body,type});
-    if(method==="PUT") {assert.deepEqual(headers,{});return "";}
+    if(method==="PUT") {
+      assert.deepEqual(headers,signed ? {"Content-Disposition":"attachment; filename*=UTF-8''"+fileName} : {});
+      return "";
+    }
     if(method==="GET") {assert.deepEqual(headers,{});return malformed?new TextEncoder().encode("HTML error").buffer:bytes.buffer;}
     assert.equal(headers["X-Api-Key"],"ft_test");
     if(url.endsWith("getModelList"))return wrap([{version:"mock-model",coefficient:1}]);
     if(url.endsWith("getMyWalletInfo"))return wrap({translateQuota:100,totalFreeTranslateQuota:500,useFreeTranslateQuota:25});
     if(url.endsWith("getMySubscriptionInfo"))return wrap({uploadFileSize:30});
-    if(url.endsWith("batchPresignedUploadUrl"))return wrap([{objectKey:"object",storageType:1,persignedUploadUrl:"https://example.s3.amazonaws.com/input?sig=secret"}]);
+    if(url.endsWith("batchPresignedUploadUrl")) {
+      [fileName]=JSON.parse(body).fileNameList;
+      const query=signed ? "X-Amz-SignedHeaders=content-disposition%3Bhost" : "sig=secret";
+      return wrap([{objectKey:"object",storageType:1,encodeFileName:encodedName ?? fileName,
+        persignedUploadUrl:"https://example.s3.amazonaws.com/input?"+query}]);
+    }
     if(url.endsWith("isOcr"))return wrap({isOcr:1,isDoubleDeck:0});
-    if(url.endsWith("batchSubmitTranslateTask"))return wrap({batchNo:"batch"});
-    if(url.endsWith("searchTranslateFileByBatchNo"))return wrap([{batchNo:"batch",sourceFileName:"document.pdf",status,translateOrderNo:"order"}]);
+    if(url.endsWith("batchSubmitTranslateTask"))return wrap(missingBatch ? null : {batchNo:"batch"});
+    if(url.endsWith("searchTranslateFileByBatchNo"))return wrap([{batchNo:"batch",sourceFileName:fileName,status,translateOrderNo:"order"}]);
+    if(url.endsWith("searchTranslateFilePage")) {
+      assert.equal(JSON.parse(body).sourceFileName,fileName);
+      const row={batchNo:null,sourceFileName:fileName,status,translateOrderNo:"order"};
+      return wrap({records:[row, duplicate ? row : {...row,sourceFileName:"unrelated.pdf"}]});
+    }
     if(url.endsWith("getTranslateS3DownloadUrl"))return 'event:[PROCESS]\ndata:\n\nevent:[DONE]\ndata:{"translateOrderNo":"order","url":"https://example.s3.amazonaws.com/output?sig=secret"}\n\n';
     throw Error("unexpected endpoint");
   };
@@ -25,7 +39,7 @@ function fixture({status=3,confirm=true,malformed=false}={}) {
 test("full official sequence, correct OCR/math and side-by-side type; no key on storage",async()=>{
  const f=fixture();assert.deepEqual(await translateBelinPDF(f.request,bytes,f.options),bytes);
  const submits=f.calls.filter(x=>x.url.endsWith("batchSubmitTranslateTask"));assert.equal(submits.length,1);
- const data=JSON.parse(submits[0].body);assert.equal(data.isMath,1);assert.equal(data.isOcr,1);assert.equal(data.fileList[0].fileName,"document.pdf");
+ const data=JSON.parse(submits[0].body);assert.equal(data.isMath,1);assert.equal(data.isOcr,1);assert.match(data.fileList[0].fileName,/^document-[a-z0-9]+-[a-z0-9]*\.pdf$/);
  assert.equal(JSON.parse(f.calls.find(x=>x.url.endsWith("getTranslateS3DownloadUrl")).body).urlType,3);
  assert.equal(outputType("stacked"),4);assert.equal(outputType("translation"),2);
 });
@@ -44,4 +58,29 @@ test("malicious signed URL never receives the source PDF or API key",async()=>{
    return f.request(method,url,headers,body,type);
  };
  await assert.rejects(translateBelinPDF(request,bytes,f.options),/存储地址/);assert.equal(writes,0);
+});
+
+
+test("sends BelinDoc's signed S3 disposition without sending the API key",async()=>{
+  const f=fixture({signed:true});
+  assert.deepEqual(await translateBelinPDF(f.request,bytes,f.options),bytes);
+  const invalid=fixture({signed:true,encodedName:"file\r\nX-Injection:true"});
+  await assert.rejects(translateBelinPDF(invalid.request,bytes,invalid.options),/编码文件名/);
+  assert.ok(!invalid.calls.some(call=>call.method==="PUT"));
+});
+
+test("recovers a batchless job by unique synthetic name without a second submission",async()=>{
+  const f=fixture({missingBatch:true});
+  assert.deepEqual(await translateBelinPDF(f.request,bytes,f.options),bytes);
+  assert.equal(f.calls.filter(call=>call.url.endsWith("batchSubmitTranslateTask")).length,1);
+  const ambiguous=fixture({missingBatch:true,duplicate:true});
+  await assert.rejects(translateBelinPDF(ambiguous.request,bytes,ambiguous.options),/不匹配的文档任务/);
+  assert.ok(!ambiguous.calls.some(call=>call.method==="GET"));
+});
+
+test("accepts only the observed BelinDoc CloudFront distribution for downloads",()=>{
+  const url="https://dvsc0lrgzfinw.cloudfront.net/test.pdf";
+  assert.equal(signedBelinURL(url,"download"),url);
+  assert.throws(()=>signedBelinURL(url));
+  assert.throws(()=>signedBelinURL("https://another.cloudfront.net/test.pdf","download"));
 });

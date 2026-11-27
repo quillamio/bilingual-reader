@@ -97,6 +97,7 @@
         <html:option value="llamaparse">LlamaParse（云端 API）</html:option>
         <html:option value="doc2x">Doc2X（云端 API）</html:option>
         <html:option value="mathpix">Mathpix（云端 API）</html:option>
+        <html:option value="paddleocr">PaddleOCR（云端扫描件解析）</html:option>
       </html:select>
     </hbox>
     <html:div id="bilingualreader-docling-section" hidden="hidden">
@@ -136,6 +137,18 @@
     </html:div>
     <html:div id="bilingualreader-cloud-doc2x-section" hidden="hidden"><html:label>Doc2X API Key <html:input id="bilingualreader-cloud-doc2x-key" type="password" autocomplete="off"/></html:label><html:label>模型 v2 / v3-2026 <html:input id="bilingualreader-cloud-doc2x-model" type="text"/></html:label></html:div>
     <html:div id="bilingualreader-cloud-mathpix-section" hidden="hidden"><html:label>Mathpix App Key <html:input id="bilingualreader-cloud-mathpix-key" type="password" autocomplete="off"/></html:label><html:label>Mathpix App ID <html:input id="bilingualreader-cloud-mathpix-model" type="text"/></html:label></html:div>
+    <html:div id="bilingualreader-cloud-paddleocr-section" hidden="hidden">
+      <html:label for="bilingualreader-cloud-paddleocr-key">PaddleOCR Access Token</html:label>
+      <html:input id="bilingualreader-cloud-paddleocr-key" type="password" autocomplete="off"/>
+      <html:label for="bilingualreader-cloud-paddleocr-model">文档解析模型</html:label>
+      <html:select id="bilingualreader-cloud-paddleocr-model">
+        <html:option value="PaddleOCR-VL-1.6">PaddleOCR-VL-1.6</html:option>
+        <html:option value="PaddleOCR-VL-1.5">PaddleOCR-VL-1.5</html:option>
+        <html:option value="PaddleOCR-VL">PaddleOCR-VL</html:option>
+        <html:option value="PP-StructureV3">PP-StructureV3</html:option>
+      </html:select>
+      <html:p>导出时会先征求上传整篇 PDF 的同意。额度和文档留存遵循 PaddleOCR 服务规则。</html:p>
+    </html:div>
     <html:div id="bilingualreader-cloud-llamaparse-section" hidden="hidden">
       <html:label for="bilingualreader-cloud-llamaparse-key">LlamaParse API Key</html:label>
       <html:input id="bilingualreader-cloud-llamaparse-key" type="password" autocomplete="off" style="width: 340px; margin-left: 8px"/>

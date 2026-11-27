@@ -30,19 +30,22 @@ export async function exportBelinDoc(reader: any, button: HTMLButtonElement | nu
           try {
             return await withPDFOperationDeadline("BelinDoc 存储请求",180000,async()=>{
               const response=await main.fetch(url,{method,body:body as ArrayBuffer|undefined,headers,credentials:"omit",redirect:"error",cache:"no-store",signal:abort.signal});
-              if(!response.ok) throw new Error("存储请求失败");
+              if (!response.ok) throw Object.assign(new Error("存储请求失败"), { status: response.status });
               return responseType==="arraybuffer"?await response.arrayBuffer():await response.text();
             },()=>abort.abort(),task);
           } finally {abort.abort();}
         }
         const xhr = await withPDFOperationDeadline<any>("BelinDoc 请求",180000,
           () => Zotero.HTTP.request(method,url,{body,headers,responseType,timeout:175000,followRedirects:false,noCache:true,debug:false} as any),undefined,task);
-        if (xhr.status < 200 || xhr.status >= 300) throw new Error("HTTP " + xhr.status);
+        if (xhr.status < 200 || xhr.status >= 300) throw Object.assign(new Error("HTTP 请求失败"), { status: xhr.status });
         return responseType === "json" && typeof xhr.response === "string" ? JSON.parse(xhr.response):xhr.response;
       } catch (error: any) {
         if (task?.cancelled || error instanceof PDFExportCancelledError) throw new PDFExportCancelledError();
         const status = Number(error?.status || error?.xmlhttp?.status || 0);
-        throw new Error("BelinDoc 请求失败" + (status >= 400 && status < 600 ? "（HTTP " + status + "）":"（网络、超时或响应异常）") + "；若已提交，请查看云端历史，勿直接重复扣费。");
+        const stage = method === "PUT" ? "上传原始 PDF" : method === "GET" ? "下载 PDF" : "API 请求";
+        const detail = status >= 400 && status < 600 ? "（HTTP " + status + "）" : "（网络、超时或响应异常）";
+        const advice = method === "PUT" ? "。尚未提交翻译任务。" : "；若已提交，请查看云端历史，避免重复扣费。";
+        throw new Error("BelinDoc " + stage + "失败" + detail + advice);
       }
     };
     const bytes = await withPDFOperationDeadline("BelinDoc 云端流程",30*60*1000,() => translateBelinPDF(request,original,{

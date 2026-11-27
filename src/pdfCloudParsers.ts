@@ -4,11 +4,12 @@
  * prevent accidental key disclosure to arbitrary hosts.
  */
 import type { NativeDocument } from "./pdfNativeModel";
-import { PDF_DEADLINES, writeTemporaryWithDeadline, waitForPDFExport } from "./pdfOperationDeadline";
+import { PDF_DEADLINES, writeTemporaryWithDeadline, waitForPDFExport, withPDFOperationDeadline } from "./pdfOperationDeadline";
 import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
-import { CLOUD_NAMES, normalizeMinerU, normalizeMarkdownPages, type CloudParser } from "./pdfCloudModel";
+import { CLOUD_NAMES, normalizeMinerU, normalizeMarkdownPages, normalizePaddleOCR, type CloudParser } from "./pdfCloudModel";
 
 import { parseDoc2X, parseMathpix, type ParseRequest } from "./externalPDFClient";
+import { parsePaddleOCR, PADDLE_MODELS, PADDLE_RESULT_LIMIT } from "./paddleOCRClient";
 import { recordDiagnostic } from "./taskDiagnostics";
 
 const PREF = "extensions.zotero.bilingualreader.native.cloud.";
@@ -21,7 +22,7 @@ export function setCloudKey(provider: CloudParser, key: string): void {
   (Zotero.Prefs as any).set(PREF + provider + ".key", key.trim(), true);
 }
 export function getCloudModel(provider: CloudParser): string {
-  const defaults = { mineru: "vlm", mistral: "mistral-ocr-latest", llamaparse: "agentic", doc2x: "v3-2026", mathpix: "" };
+  const defaults = { mineru: "vlm", mistral: "mistral-ocr-latest", llamaparse: "agentic", doc2x: "v3-2026", mathpix: "", paddleocr: PADDLE_MODELS[0] };
   const value = (Zotero.Prefs as any).get(PREF + provider + ".model", true);
   return typeof value === "string" && value.trim() ? value.trim() : defaults[provider];
 }
@@ -49,7 +50,7 @@ async function request(method: "GET" | "POST" | "PUT", url: string,
       body, headers, responseType, timeout, followRedirects: false,
       noCache: true, debug: false,
     } as any);
-    if (xhr.status < 200 || xhr.status >= 300) throw new Error("HTTP " + xhr.status);
+    if (xhr.status < 200 || xhr.status >= 300) throw Object.assign(new Error("HTTP 请求失败"), { status: xhr.status });
     return typeof xhr.response === "string" && responseType === "json"
       ? JSON.parse(xhr.response) : xhr.response;
   } catch (error: any) {
@@ -256,6 +257,61 @@ async function llamaparse(bytes: Uint8Array, key: string, model: string, base: N
   }, check, task);
   return normalizeMarkdownPages(base, "llamaparse", result?.markdown?.pages);
 }
+async function downloadPaddleResult(url: string, task?: PDFExportTask): Promise<string> {
+  const win = Zotero.getMainWindow();
+  const abort = new win.AbortController();
+  try {
+    return await withPDFOperationDeadline("PaddleOCR 下载结果", 60000, async () => {
+      let response: Response;
+      try {
+        response = await win.fetch(url, { credentials: "omit", redirect: "error",
+          cache: "no-store", signal: abort.signal });
+      } catch (_) {
+        throw new Error("PaddleOCR 下载结果失败（网络异常）。");
+      }
+      if (!response.ok) throw new Error("PaddleOCR 下载结果失败（HTTP " + response.status + "）。");
+      if (Number(response.headers.get("Content-Length")) > PADDLE_RESULT_LIMIT || !response.body) {
+        throw new Error("PaddleOCR 结果为空或超过 24 MB。");
+      }
+      const reader = response.body.getReader() as ReadableStreamDefaultReader;
+      const decoder = new TextDecoder();
+      const parts: string[] = [];
+      let size = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > PADDLE_RESULT_LIMIT) throw new Error("PaddleOCR 结果超过 24 MB。");
+          parts.push(decoder.decode(value, { stream: true }));
+        }
+        parts.push(decoder.decode(new Uint8Array()));
+      } finally { reader.releaseLock(); }
+      return parts.join("");
+    }, () => abort.abort(), task);
+  } finally { abort.abort(); }
+}
+
+async function paddleOCR(bytes: Uint8Array, key: string, model: string, base: NativeDocument,
+  check?: () => boolean, task?: PDFExportTask): Promise<NativeDocument> {
+  const verify = () => { task?.throwIfCancelled(); cancelled(check); };
+  recordDiagnostic("paddleocr", "parse", "start");
+  try {
+    const rows = await parsePaddleOCR(
+      (method, url, headers, body, format) => format === "text"
+        ? downloadPaddleResult(url, task)
+        : request(method, url, typeof body === "string" ? binary(encode(body)) : body, headers, "json", 60000),
+      bytes, key, model, base.pages.length, { check: verify, wait: ms => waitForPDFExport(ms, task) },
+    );
+    const result = normalizePaddleOCR(base, rows);
+    recordDiagnostic("paddleocr", "parse", "success", undefined, result.pages.length);
+    return result;
+  } catch (error) {
+    recordDiagnostic("paddleocr", "parse", task?.cancelled ? "cancelled" : "failure");
+    throw error;
+  }
+}
+
 export async function parseWithCloudProvider(provider: CloudParser, bytes: Uint8Array,
   base: NativeDocument, check?: () => boolean, task?: PDFExportTask): Promise<NativeDocument> {
   const key = getCloudKey(provider);
@@ -267,6 +323,7 @@ export async function parseWithCloudProvider(provider: CloudParser, bytes: Uint8
     case "mineru": return mineru(bytes, key, model, base, check, task);
     case "mistral": return mistral(bytes, key, model, base);
     case "llamaparse": return llamaparse(bytes, key, model, base, check, task);
+    case "paddleocr": return paddleOCR(bytes, key, model, base, check, task);
     case "doc2x": case "mathpix": {
       const verify = () => { task?.throwIfCancelled(); cancelled(check); };
       const transport:ParseRequest = async (method,url,headers,body) => {

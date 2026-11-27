@@ -613,7 +613,7 @@ describe("native Zotero reading-mode highlight layout", function () {
     } finally { setPDFSideRenderer(previous); }
   });
 
-  nativeTest("places normalized OCR text on an image-only PDF and keeps its diagram", async () => {
+  nativeTest("exports an image-only PDF through MinerU geometry and the PaddleOCR provider", async () => {
     const scanDoc = Zotero.getMainWindow().document;
     const canvas = scanDoc.createElementNS("http://www.w3.org/1999/xhtml", "canvas") as HTMLCanvasElement;
     canvas.width = 600;
@@ -659,6 +659,81 @@ describe("native Zotero reading-mode highlight layout", function () {
         .getService(Components.interfaces.nsIEnvironment);
       const dir = env.get("BR_PDF_REGRESSION_DIR");
       if (dir) output.copyTo(Zotero.File.pathToFile(dir), "in-place-scanned.pdf");
+      const url = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs";
+      const resultURL = "https://paddleocr-store-4.bj.bcebos.com/synthetic.jsonl";
+      const win = Zotero.getMainWindow();
+      const previousGet = Zotero.Prefs.get;
+      const previousRequest = Zotero.HTTP.request;
+      const previousFetch = win.fetch;
+      const previousLayout = getPDFExportLayout();
+      const preferences: Record<string,string> = {
+        "native.backend":"paddleocr", "native.cloud.paddleocr.key":"synthetic-paddle-token",
+        "engine":"bing", "export.provider":"local",
+      };
+      const calls: string[] = [];
+      const alerts: string[] = [];
+      let permitUpload = false;
+      const prompts: string[] = [];
+      const cloudReader = {
+        itemID: scan.id, _internalReader: active._internalReader,
+        _iframeWindow: {
+          document: active._iframeWindow.document,
+          confirm(message:string) {
+            prompts.push(message);
+            return !message.includes("上传") || permitUpload;
+          },
+          alert(message:string) { alerts.push(message); },
+        },
+      };
+      try {
+        Zotero.Prefs.get = ((key:string, global?:boolean) => {
+          const name = key.replace(/^extensions\.zotero\.bilingualreader\./u,"");
+          return preferences[name] ?? previousGet.call(Zotero.Prefs,key,global);
+        }) as typeof previousGet;
+        Zotero.HTTP.request = (async (method:string, destination:string, options:any) => {
+          calls.push(method + " " + destination);
+          if (destination.startsWith("https://edge.microsoft.com/")) {
+            return {status:200,response:[{translations:[{text:"扫描文档中文译文。"}]}]};
+          }
+          assert.equal(options.headers.Authorization,"Bearer synthetic-paddle-token");
+          const data = destination === url && method === "POST" ? {jobId:"scan"}
+            : destination === url + "/scan" && method === "GET"
+              ? {state:"done",resultUrl:{jsonUrl:resultURL}} : assert.fail("Unexpected PaddleOCR request");
+          return {status:200,response:{code:0,data}};
+        }) as typeof previousRequest;
+        win.fetch = (async (url:string, options:RequestInit) => {
+          assert.equal(url,resultURL);
+          assert.equal(options.credentials,"omit");
+          assert.equal(options.redirect,"error");
+          assert.isUndefined(options.headers);
+          return new win.Response(JSON.stringify({result:{layoutParsingResults:[{
+            markdown:{text:"English text in the scan"},
+            prunedResult:{width:600,height:800,parsing_res_list:[
+              {block_label:"text",block_content:"English text in the scan",block_bbox:[60,80,270,110]},
+            ]},
+          }]}}));
+        }) as typeof previousFetch;
+        setPDFExportLayout("side-by-side");
+        await exportBilingualPDF(cloudReader);
+        assert.isEmpty(calls,"Upload declined");
+        permitUpload = true;
+        const before = imageOnly.getAttachments();
+        await exportBilingualPDF(cloudReader);
+        assert.include(prompts.join(" "), "PaddleOCR");
+        assert.equal(calls.filter(call=>call==="POST "+url).length,1);
+        assert.include(alerts.join(" "), "左右对照导出成功");
+        const [newID] = imageOnly.getAttachments().filter(itemID=>!before.includes(itemID));
+        assert.isOk(newID);
+        const result = Zotero.File.pathToFile((await Zotero.Items.get(newID).getFilePathAsync()) as string);
+        assert.equal((await PDFDocument.load(await readPDFFile(result))).getPageCount(),1);
+        if (dir) result.copyTo(Zotero.File.pathToFile(dir), "paddleocr-scanned.pdf");
+      } finally {
+        setPDFExportLayout(previousLayout);
+        Zotero.Prefs.get = previousGet;
+        Zotero.HTTP.request = previousRequest;
+        win.fetch = previousFetch;
+      }
+
     } finally {
       if (file.exists()) file.remove(false);
       await imageOnly.eraseTx();
