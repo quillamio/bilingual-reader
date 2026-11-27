@@ -1,7 +1,7 @@
 import { PDFDocument } from "pdf-lib";
 import { getLocalPDFURL,getLocalPDFToken,getLocalPDFEngine,getPDFExportLayout } from "./settings";
 import { validateDoclingEndpoint } from "./pdfNativeDocling";
-import { readOriginalAttachment,writePDFFile,composeSideBySidePDF } from "./pdfVectorExport";
+import { readOriginalAttachment,writePDFFile,pairTranslatedPDF } from "./pdfVectorExport";
 import { importExportedPDF } from "./readerUI";
 import { withPDFOperationDeadline } from "./pdfOperationDeadline";
 import { checkBelinPDF } from "./belinDocClient";
@@ -39,9 +39,7 @@ export async function exportLocalPDF(reader:any,button:HTMLButtonElement|null,ta
     if(!translated.getPageCount())throw new Error("本机翻译返回空 PDF。");
     if(side){
       const count=(await PDFDocument.load(original,{updateMetadata:false})).getPageCount();
-      if(translated.getPageCount()!==count)throw new Error("本机译文页数与原始 PDF 不一致，不能可靠左右配对。");
-      async function* pages(){for(let index=0;index<count;index++){task?.throwIfCancelled();const doc=await PDFDocument.create();const [page]=await doc.copyPages(translated,[index]);doc.addPage(page);yield {pageIndex:index,bytes:await doc.save()};}}
-      result=await composeSideBySidePDF(original,pages(),count,task);
+      result = await pairTranslatedPDF(original, translated, count, task);
     }
     task?.throwIfCancelled();
     temp=Zotero.getTempDirectory();temp.append("local-pdf-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".pdf");

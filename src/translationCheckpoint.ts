@@ -48,10 +48,11 @@ export interface ParagraphPassOptions<T, R> {
   items: T[];
   translate: (item: T) => Promise<R>;
   success: (item: T, result: R) => void;
-  failure: (item: T) => void;
+  failure: (item: T, error: unknown) => void;
   cancelled: () => boolean;
   isCancellation: (error: unknown) => boolean;
   maxConsecutiveFailures: number;
+  countsAsConsecutiveFailure?: (error: unknown) => boolean;
   concurrency?: number;
   progress?: (done: number, total: number, failed: number, paused: boolean) => void;
 }
@@ -73,8 +74,9 @@ export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>
         catch (error) {
           if (options.cancelled() || options.isCancellation(error)) throw error;
           failed.add(item);
-          options.failure(item);
-          if (++streak >= Math.max(1, options.maxConsecutiveFailures)) paused = true;
+          options.failure(item, error);
+          if (options.countsAsConsecutiveFailure?.(error) === false) streak = 0;
+          else if (++streak >= Math.max(1, options.maxConsecutiveFailures)) paused = true;
           report(); continue;
         }
         check();

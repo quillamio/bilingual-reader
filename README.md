@@ -174,7 +174,7 @@ AGPL-3.0-or-later。Google / Bing 与其余服务适配器参考并改编自
 
 ### PaddleOCR 扫描件解析
 
-在「Zotero 设置 → 中英对照 → 解析和导出设置」选择 PaddleOCR 并填入 AI Studio Access Token。导出服务选「本地生成」，打开普通 PDF 页面视图，选择左右或上下对照并点击打印按钮。默认模型为 PaddleOCR-VL-1.6。插件会先询问是否上传整个 PDF，然后解析页面结构，再使用已配置的翻译引擎生成译文。左右对照使用可验证的 OCR 文字框定位。坐标不可靠时，译文放入续页。详见 [PaddleOCR 官方 API](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html)。
+在「Zotero 设置 → 中英对照 → 阅读与导出」选择「左右对照」，再选 PaddleOCR 并填入 AI Studio Access Token。打开 PDF 后点击打印按钮。默认模型为 PaddleOCR-VL-1.6。插件会先询问是否上传整个 PDF，然后解析页面结构，再使用已配置的翻译引擎生成译文。左右对照使用可验证的 OCR 文字框定位。坐标不可靠时，译文放入续页。详见 [PaddleOCR 官方 API](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html)。
 
 ### 第三方来源补充
 - [zotero-fulltext-pdf-translate](https://github.com/coderirse/zotero-fulltext-pdf-translate)：参考其阅读器外独立运行全文引擎、左右并排和挂回 Zotero 附件的流程。

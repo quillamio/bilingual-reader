@@ -80,3 +80,12 @@ test("cancellation forbids fallback and late 429 still cools the provider", asyn
 test("all failed produces sanitized diagnostics, no forced fallback", async () => {
   const router = new TranslationRouter(); await assert.rejects(run(router,["bing"],async () => {throw new Error("secret key PDF content");}),e => /bing/.test(e.message) && !/secret/.test(e.message));
 });
+
+test("translation quality rejections never cool down a reachable provider", async () => {
+  const router = new TranslationRouter(5, 100, 50);
+  for (let index = 0; index < 3; index++) {
+    await assert.rejects(run(router, ["google"], async () => ""),
+      error => error.rejectedTranslationOnly && /未通过校验/.test(error.message));
+  }
+  assert.equal(await run(router, ["google"], async () => "译文"), "译文");
+});

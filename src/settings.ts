@@ -279,8 +279,16 @@ export function setPDFSideRenderer(value: string): void {
   setStringPref(BASE + ".export.sideRenderer", value === "browser" || value === "direct" ? value : "auto");
 }
 
-export function getPDFExportProvider(): "local" | "belindoc" | "localpdf" { const v=getStringPref(BASE+".export.provider","local");return v==="belindoc"||v==="localpdf"?v:"local"; }
-export function setPDFExportProvider(value:string):void { setStringPref(BASE+".export.provider",value==="belindoc"||value==="localpdf"?value:"local"); }
+export type PDFExportProvider = "local" | "belindoc" | "paddleocr" | "localpdf";
+function normalizePDFExportProvider(value: string): PDFExportProvider {
+  return value === "belindoc" || value === "paddleocr" || value === "localpdf" ? value : "local";
+}
+export function getPDFExportProvider(): PDFExportProvider {
+  return normalizePDFExportProvider(getStringPref(BASE + ".export.provider", "local"));
+}
+export function setPDFExportProvider(value: string): void {
+  setStringPref(BASE + ".export.provider", normalizePDFExportProvider(value));
+}
 export function getLocalPDFURL():string {return getStringPref(BASE+".localpdf.url","http://127.0.0.1:8787");}
 export function setLocalPDFURL(v:string):void {setStringPref(BASE+".localpdf.url",v);}
 export function getLocalPDFToken():string {return getStringPref(BASE+".localpdf.token","");}

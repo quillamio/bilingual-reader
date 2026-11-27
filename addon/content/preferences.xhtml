@@ -21,63 +21,51 @@
   </hbox>
 </groupbox>
 
-<groupbox class="bilingualreader-preferences-section" id="bilingualreader-fallback-section">
-  <label><html:h3>免费翻译自动容灾</html:h3></label>
-  <html:label><html:input id="bilingualreader-fallback-enabled" type="checkbox"/> 首选免费引擎或 Translate for Zotero 失败时，允许将待翻译文字发送至下列备用服务</html:label>
-  <html:label for="bilingualreader-fallback-order">备用引擎顺序（逗号分隔，首选引擎始终优先）</html:label>
-  <html:input id="bilingualreader-fallback-order" type="text" style="width: 560px; max-width: 100%" />
-  <html:p style="max-width: 760px">可用 ID：bing, google, googleapi, tencenttransmart, youdao, huoshanweb, mymemory, cnki, iciba。未填写的服务不会被自动选用。Google 两入口共享限流状态；API 付费及本地引擎不会自动切换。默认关闭备用服务，开启即同意文字发送给所列服务。免费网页接口可能限额、停止服务或处理用户文本，不适合未发表或敏感资料。</html:p>
-</groupbox>
-
-<groupbox class="bilingualreader-preferences-section" id="bilingualreader-service-config-section">
-  <label><html:h3>引擎配置</html:h3></label>
-  <html:p id="bilingualreader-service-config-hint">
-  </html:p>
-  <html:div id="bilingualreader-service-fields" style="display: flex; flex-direction: column; gap: 4px; max-width: 760px"></html:div>
-  <hbox align="center">
-    <html:button id="bilingualreader-test-service" type="button" style="padding: 2px 12px">
-      测试服务
-    </html:button>
-    <html:span style="margin-left: 10px; max-width: 550px">
-      向所选服务发送一条测试短句。
-    </html:span>
-  </hbox>
-  <html:p id="bilingualreader-dictionary-note">
-    词典类服务（不推荐用于长文翻译）：Cambridge、Bing Dict 等只支持查词。
-  </html:p>
-</groupbox>
-
-<groupbox class="bilingualreader-preferences-section" id="bilingualreader-pdftranslate-section">
-  <label><html:h3>Translate for Zotero</html:h3></label>
-  <html:p
-    id="bilingualreader-pdftranslate-status"
-    style="max-width: 760px"
-  ></html:p>
-</groupbox>
-
 <groupbox class="bilingualreader-preferences-section" id="bilingualreader-native-section">
-  <label><html:h3>双语阅读与 PDF 导出</html:h3></label>
-  <html:p>点 🀄 开启上下双语对照，点 🖨️ 导出 PDF。Zotero 阅读模式失败时，已配置的 MinerU 可在确认上传后接替解析。</html:p>
+  <label><html:h3>阅读与导出</html:h3></label>
   <hbox align="center">
-    <html:label for="bilingualreader-export-layout" style="min-width: 140px">PDF 导出版式</html:label>
-    <html:select id="bilingualreader-export-layout" style="min-width: 240px; padding: 2px 8px">
-      <html:option value="stacked">上下对照</html:option>
-      <html:option value="side-by-side">左右对照（原 PDF｜原位译文）</html:option>
+    <html:label for="bilingualreader-export-layout">对照方式</html:label>
+    <html:select id="bilingualreader-export-layout">
+      <html:option value="stacked">上下对照 · Zotero 阅读模式（默认）</html:option>
+      <html:option value="side-by-side">左右对照 · PDF 附件</html:option>
     </html:select>
   </hbox>
+  <html:p id="bilingualreader-stacked-help">点 🀄 在原文下方显示译文，点 🔄 补译。</html:p>
+  <html:div id="bilingualreader-side-settings" hidden="hidden">
+    <html:label for="bilingualreader-export-provider">左右导出方式</html:label>
+    <html:select id="bilingualreader-export-provider">
+      <html:option value="local">选择导出方式</html:option>
+      <html:option value="belindoc">BelinDoc</html:option>
+      <html:option value="paddleocr">PaddleOCR</html:option>
+      <html:option value="localpdf">PDF2zh</html:option>
+    </html:select>
+    <html:div id="bilingualreader-belin-section" hidden="hidden">
+      <html:label>API Key <html:input id="bilingualreader-belin-key" type="password" autocomplete="off"/></html:label>
+      <html:label>模型 <html:input id="bilingualreader-belin-model" type="text" placeholder="例如 Gemini-2.5-Flash"/></html:label>
+      <html:label>OCR <html:select id="bilingualreader-belin-ocr"><html:option value="auto">自动</html:option><html:option value="off">关闭</html:option><html:option value="on">开启</html:option></html:select></html:label>
+    </html:div>
+    <html:div id="bilingualreader-localpdf-section" hidden="hidden">
+      <html:label>本机桥接 <html:input id="bilingualreader-localpdf-url" type="text" placeholder="http://127.0.0.1:8787"/></html:label>
+      <html:label>桥接令牌 <html:input id="bilingualreader-localpdf-token" type="password" autocomplete="off"/></html:label>
+      <html:label>引擎 <html:select id="bilingualreader-localpdf-engine"><html:option value="pdf2zh-next">PDF2zh-next</html:option><html:option value="babeldoc">BabelDOC</html:option></html:select></html:label>
+      <html:p>翻译服务的 API Key 在本机引擎配置文件中填写。</html:p>
+    </html:div>
+    <html:div id="bilingualreader-cloud-paddleocr-section" hidden="hidden">
+      <html:label for="bilingualreader-cloud-paddleocr-key">PaddleOCR Access Token</html:label>
+      <html:input id="bilingualreader-cloud-paddleocr-key" type="password" autocomplete="off"/>
+      <html:label for="bilingualreader-cloud-paddleocr-model">文档解析模型</html:label>
+      <html:select id="bilingualreader-cloud-paddleocr-model">
+        <html:option value="PaddleOCR-VL-1.6">PaddleOCR-VL-1.6</html:option>
+        <html:option value="PaddleOCR-VL-1.5">PaddleOCR-VL-1.5</html:option>
+        <html:option value="PaddleOCR-VL">PaddleOCR-VL</html:option>
+        <html:option value="PP-StructureV3">PP-StructureV3</html:option>
+      </html:select>
+      <html:p>识别后由上方选定的翻译引擎生成译文。</html:p>
+    </html:div>
+    <html:p>点 🖨️ 生成 PDF 并附到当前文献。云端服务会在上传前询问。</html:p>
+  </html:div>
   <html:details id="bilingualreader-pdf-troubleshooting">
-    <html:summary style="cursor: pointer">解析和导出设置</html:summary>
-    <html:p>整篇 PDF 导出服务（默认本地；不影响普通段落翻译）</html:p>
-    <html:select id="bilingualreader-export-provider"><html:option value="local">本地生成（默认）</html:option><html:option value="belindoc">BelinDoc 云端整篇翻译</html:option><html:option value="localpdf">BabelDOC / PDF2zh-next 本机桥接</html:option></html:select>
-    <html:label>本机翻译服务 <html:input id="bilingualreader-localpdf-url" type="text" placeholder="http://127.0.0.1:8787"/></html:label>
-    <html:label>访问令牌 <html:input id="bilingualreader-localpdf-token" type="password" autocomplete="off"/></html:label>
-    <html:label>本机引擎 <html:select id="bilingualreader-localpdf-engine"><html:option value="pdf2zh-next">PDF2zh-next</html:option><html:option value="babeldoc">BabelDOC</html:option></html:select></html:label>
-    <html:p>需手动启动项目 scripts/local_pdf_server.py 并安装对应引擎。仅接受本机服务，云端模型仍可能收费。</html:p>
-    <html:label>BelinDoc API Key <html:input id="bilingualreader-belin-key" type="password" autocomplete="off"/></html:label>
-    <html:label>官方模型版本 <html:input id="bilingualreader-belin-model" type="text" placeholder="从官方 getModelList 获取"/></html:label>
-    <html:label>OCR <html:select id="bilingualreader-belin-ocr"><html:option value="auto">自动检测</html:option><html:option value="off">关闭</html:option><html:option value="on">开启（额外消耗额度）</html:option></html:select></html:label>
-    <html:label>BelinDoc 输出 <html:select id="bilingualreader-belin-layout"><html:option value="side-by-side">左右对照</html:option><html:option value="stacked">上下对照</html:option><html:option value="translation">仅译文</html:option></html:select></html:label>
-    <html:p>官方文档：https://belindoc.com/docs 。API Key 保存在 Zotero 本地首选项（未加密），云端导出需两次确认，不会自动作为免费备用引擎。取消本地等待不代表取消服务端任务。</html:p>
+    <html:summary>高级解析选项</html:summary>
     <hbox align="center">
       <html:label for="bilingualreader-side-renderer" style="min-width: 140px">左右对照生成方式</html:label>
       <html:select id="bilingualreader-side-renderer" style="min-width: 320px">
@@ -97,7 +85,6 @@
         <html:option value="llamaparse">LlamaParse（云端 API）</html:option>
         <html:option value="doc2x">Doc2X（云端 API）</html:option>
         <html:option value="mathpix">Mathpix（云端 API）</html:option>
-        <html:option value="paddleocr">PaddleOCR（云端扫描件解析）</html:option>
       </html:select>
     </hbox>
     <html:div id="bilingualreader-docling-section" hidden="hidden">
@@ -137,18 +124,6 @@
     </html:div>
     <html:div id="bilingualreader-cloud-doc2x-section" hidden="hidden"><html:label>Doc2X API Key <html:input id="bilingualreader-cloud-doc2x-key" type="password" autocomplete="off"/></html:label><html:label>模型 v2 / v3-2026 <html:input id="bilingualreader-cloud-doc2x-model" type="text"/></html:label></html:div>
     <html:div id="bilingualreader-cloud-mathpix-section" hidden="hidden"><html:label>Mathpix App Key <html:input id="bilingualreader-cloud-mathpix-key" type="password" autocomplete="off"/></html:label><html:label>Mathpix App ID <html:input id="bilingualreader-cloud-mathpix-model" type="text"/></html:label></html:div>
-    <html:div id="bilingualreader-cloud-paddleocr-section" hidden="hidden">
-      <html:label for="bilingualreader-cloud-paddleocr-key">PaddleOCR Access Token</html:label>
-      <html:input id="bilingualreader-cloud-paddleocr-key" type="password" autocomplete="off"/>
-      <html:label for="bilingualreader-cloud-paddleocr-model">文档解析模型</html:label>
-      <html:select id="bilingualreader-cloud-paddleocr-model">
-        <html:option value="PaddleOCR-VL-1.6">PaddleOCR-VL-1.6</html:option>
-        <html:option value="PaddleOCR-VL-1.5">PaddleOCR-VL-1.5</html:option>
-        <html:option value="PaddleOCR-VL">PaddleOCR-VL</html:option>
-        <html:option value="PP-StructureV3">PP-StructureV3</html:option>
-      </html:select>
-      <html:p>导出时会先征求上传整篇 PDF 的同意。额度和文档留存遵循 PaddleOCR 服务规则。</html:p>
-    </html:div>
     <html:div id="bilingualreader-cloud-llamaparse-section" hidden="hidden">
       <html:label for="bilingualreader-cloud-llamaparse-key">LlamaParse API Key</html:label>
       <html:input id="bilingualreader-cloud-llamaparse-key" type="password" autocomplete="off" style="width: 340px; margin-left: 8px"/>
@@ -156,11 +131,76 @@
       <html:label for="bilingualreader-cloud-llamaparse-model">解析档位（agentic 等）</html:label>
       <html:input id="bilingualreader-cloud-llamaparse-model" type="text" style="width: 250px; margin-inline: 8px"/>
     </html:div>
-    <html:p style="max-width: 760px">
-      左右对照可使用所选解析器。位置或空间不足时，译文放到续页。云端解析上传前需确认。
-    </html:p>
   </html:details>
 </groupbox>
+
+<groupbox class="bilingualreader-preferences-section" id="bilingualreader-service-config-section">
+  <label><html:h3>引擎配置</html:h3></label>
+  <html:p id="bilingualreader-service-config-hint">
+  </html:p>
+  <html:div id="bilingualreader-service-fields" style="display: flex; flex-direction: column; gap: 4px; max-width: 760px"></html:div>
+  <hbox align="center">
+    <html:button id="bilingualreader-test-service" type="button" style="padding: 2px 12px">
+      测试服务
+    </html:button>
+    <html:span style="margin-left: 10px; max-width: 550px">
+      向所选服务发送一条测试短句。
+    </html:span>
+  </hbox>
+  <html:p id="bilingualreader-dictionary-note">
+    词典类服务（不推荐用于长文翻译）：Cambridge、Bing Dict 等只支持查词。
+  </html:p>
+</groupbox>
+
+<groupbox class="bilingualreader-preferences-section" id="bilingualreader-pdftranslate-section">
+  <label><html:h3>Translate for Zotero</html:h3></label>
+  <html:p
+    id="bilingualreader-pdftranslate-status"
+    style="max-width: 760px"
+  ></html:p>
+</groupbox>
+
+<groupbox class="bilingualreader-preferences-section" id="bilingualreader-ollama-section">
+  <label><html:h3>Ollama（可选）</html:h3></label>
+  <hbox align="center">
+    <html:label for="bilingualreader-ollama-url" style="min-width: 130px">服务地址</html:label>
+    <html:input
+      id="bilingualreader-ollama-url"
+      type="text"
+      style="width: 430px; padding: 2px 6px"
+      placeholder="http://127.0.0.1:11434"
+    />
+  </hbox>
+  <hbox align="center">
+    <html:label for="bilingualreader-ollama-model" style="min-width: 130px">模型</html:label>
+    <html:input
+      id="bilingualreader-ollama-model"
+      type="text"
+      style="width: 430px; padding: 2px 6px"
+      placeholder="gpt-oss:20b"
+    />
+  </hbox>
+  <hbox align="center">
+    <spacer width="130" />
+    <html:button id="bilingualreader-test-ollama" type="button" style="padding: 2px 12px"
+      >测试 Ollama 连接</html:button
+    >
+  </hbox>
+</groupbox>
+
+<html:details id="bilingualreader-advanced-settings">
+  <html:summary>高级翻译设置</html:summary>
+<groupbox class="bilingualreader-preferences-section" id="bilingualreader-fallback-section">
+  <label><html:h3>免费翻译自动容灾</html:h3></label>
+  <html:label><html:input id="bilingualreader-fallback-enabled" type="checkbox"/> 首选免费引擎或 Translate for Zotero 失败时，允许将待翻译文字发送至下列备用服务</html:label>
+  <html:label for="bilingualreader-fallback-order">备用引擎顺序（逗号分隔，首选引擎始终优先）</html:label>
+  <html:input id="bilingualreader-fallback-order" type="text" style="width: 560px; max-width: 100%" />
+  <html:p style="max-width: 760px">可用 ID：bing, google, googleapi, tencenttransmart, youdao, huoshanweb, mymemory, cnki, iciba。未填写的服务不会被自动选用。Google 两入口共享限流状态；API 付费及本地引擎不会自动切换。默认关闭备用服务，开启即同意文字发送给所列服务。免费网页接口可能限额、停止服务或处理用户文本，不适合未发表或敏感资料。</html:p>
+</groupbox>
+
+
+
+
 
 <groupbox class="bilingualreader-preferences-section" id="bilingualreader-page-section">
   <label><html:h3>翻译范围</html:h3></label>
@@ -324,40 +364,9 @@
   </hbox>
 </groupbox>
 
-<groupbox class="bilingualreader-preferences-section" id="bilingualreader-ollama-section">
-  <label><html:h3>Ollama（可选）</html:h3></label>
-  <hbox align="center">
-    <html:label for="bilingualreader-ollama-url" style="min-width: 130px">服务地址</html:label>
-    <html:input
-      id="bilingualreader-ollama-url"
-      type="text"
-      style="width: 430px; padding: 2px 6px"
-      placeholder="http://127.0.0.1:11434"
-    />
-  </hbox>
-  <hbox align="center">
-    <html:label for="bilingualreader-ollama-model" style="min-width: 130px">模型</html:label>
-    <html:input
-      id="bilingualreader-ollama-model"
-      type="text"
-      style="width: 430px; padding: 2px 6px"
-      placeholder="gpt-oss:20b"
-    />
-  </hbox>
-  <hbox align="center">
-    <spacer width="130" />
-    <html:button id="bilingualreader-test-ollama" type="button" style="padding: 2px 12px"
-      >测试 Ollama 连接</html:button
-    >
-  </hbox>
-</groupbox>
 
-<groupbox class="bilingualreader-preferences-section">
-  <label><html:h3>刷新说明</html:h3></label>
-  <html:p style="max-width: 760px">
-    设置自动保存。已打开的 PDF 可点 🔄 应用翻译范围和引擎设置。
-  </html:p>
-</groupbox>
+
+</html:details>
 
 <groupbox class="bilingualreader-preferences-section">
   <label><html:h3>项目主页</html:h3></label>
@@ -366,7 +375,7 @@
       id="bilingualreader-github-link"
       href="https://github.com/quillamio/bilingual-reader"
       style="cursor: pointer"
-      >https://github.com/quillamio/bilingual-reader</html:a
-    >　欢迎大家 Star ⭐️
+      >项目与使用说明</html:a
+    >
   </html:p>
 </groupbox>

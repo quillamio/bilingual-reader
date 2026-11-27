@@ -1,15 +1,15 @@
 import { PDFDocument } from "pdf-lib";
-import { BELIN_MAX_BYTES, BELIN_BASE, translateBelinPDF, type BelinRequest } from "./belinDocClient";
+import { BELIN_MAX_BYTES, BELIN_BASE, translateBelinPDF, type BelinLayout, type BelinRequest } from "./belinDocClient";
 import { getBelinKey, getBelinModel, getBelinOCR, getBelinLayout } from "./settings";
-import { readOriginalAttachment, writePDFFile } from "./pdfVectorExport";
+import { readOriginalAttachment, writePDFFile, pairTranslatedPDF } from "./pdfVectorExport";
 import { importExportedPDF } from "./readerUI";
 import { withPDFOperationDeadline, waitForPDFExport } from "./pdfOperationDeadline";
 import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
 
 let active = false;
-export async function exportBelinDoc(reader: any, button: HTMLButtonElement | null, task?: PDFExportTask): Promise<void> {
+export async function exportBelinDoc(reader: any, button: HTMLButtonElement | null, task?: PDFExportTask, layout: BelinLayout = getBelinLayout()): Promise<void> {
   if (active) throw new Error("已有 BelinDoc 导出任务，请勿重复提交。");
-  const key = getBelinKey(), model = getBelinModel(), ocr = getBelinOCR(), layout = getBelinLayout();
+  const key = getBelinKey(), model = getBelinModel(), ocr = getBelinOCR();
   if (!key || !model) throw new Error("请在插件设置中填写 BelinDoc API Key 和官方模型版本。");
   const attachment = Zotero.Items.get(Number(reader?.itemID || 0));
   if (!attachment) throw new Error("未找到 PDF 附件。");
@@ -49,7 +49,7 @@ export async function exportBelinDoc(reader: any, button: HTMLButtonElement | nu
       }
     };
     const bytes = await withPDFOperationDeadline("BelinDoc 云端流程",30*60*1000,() => translateBelinPDF(request,original,{
-      key,model,layout,ocr,
+      key, model, layout: layout === "side-by-side" ? "translation" : layout, ocr,
       check:()=>task?.throwIfCancelled(),
       wait:ms=>waitForPDFExport(ms,task),
       progress:stage=>{ if(button && !task?.cancelled){button.title="BelinDoc："+stage+" · 点击停止";button.setAttribute("aria-label",button.title);} },
@@ -59,9 +59,11 @@ export async function exportBelinDoc(reader: any, button: HTMLButtonElement | nu
     task?.throwIfCancelled();
     const pdf = await PDFDocument.load(bytes,{updateMetadata:false});
     if (!pdf.getPageCount()) throw new Error("BelinDoc 返回空 PDF。");
+    const output = layout === "side-by-side"
+      ? await pairTranslatedPDF(original, pdf, source.getPageCount(), task) : bytes;
     temp=Zotero.getTempDirectory();
     temp.append("belindoc-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".pdf");
-    await writePDFFile(temp,bytes,task);
+    await writePDFFile(temp,output,task);
     await importExportedPDF(temp,attachment,layout==="side-by-side"?"BelinDoc 左右对照":layout==="stacked"?"BelinDoc 上下对照":"BelinDoc 译文",task);
     win.alert?.("BelinDoc PDF 已保存为独立附件。云端输出请检查译文及图表完整性。");
   } finally {

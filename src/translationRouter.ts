@@ -17,6 +17,15 @@ export class TranslationHTTPError extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 }
+// Router messages contain only configured provider identifiers and fixed failure labels.
+export class TranslationRouteError extends Error {
+  readonly rejectedTranslationOnly: boolean;
+  constructor(message: string, rejectedTranslationOnly: boolean) {
+    super(message);
+    this.rejectedTranslationOnly = rejectedTranslationOnly;
+  }
+}
+class RejectedTranslation extends Error {}
 export function parseRetryAfter(value: unknown, now = Date.now()): number {
   if (typeof value !== "string" || !value.trim()) return 0;
   const text = value.trim();
@@ -119,6 +128,7 @@ export class TranslationRouter {
     const seen = new Set<string>();
     const failures: string[] = [];
     let earliest = Infinity;
+    let rejectedTranslationOnly = true;
     for (const engine of options.engines) {
       if (seen.has(engine.group)) continue;
       seen.add(engine.group);
@@ -139,7 +149,7 @@ export class TranslationRouter {
           tracked = raw.then(value => { rawSettled = true; return value; }, error => { rawSettled = true; throw error; });
           // Release only after the outcome is classified; on a timeout keep the lane until settlement.
           const value = await bounded(tracked, timeoutMs, cancellation);
-          if (!options.validate(value)) throw new Error("无有效译文");
+          if (!options.validate(value)) throw new RejectedTranslation();
           recordDiagnostic(engine.id,"request","success");
           lane.failures = 0; lane.blockedUntil = 0; lane.busy = false;
           return value;
@@ -158,6 +168,13 @@ export class TranslationRouter {
             recordDiagnostic(engine.id,"request","cancelled");
             throw new TranslationCancelledError();
           }
+          if (error instanceof RejectedTranslation) {
+            lane.failures = 0;
+            recordDiagnostic(engine.id, "request", "failure");
+            failures.push(`${engine.id}:译文未通过校验`);
+            break;
+          }
+          rejectedTranslationOnly = false;
           if (error instanceof LaneUnavailable) { recordDiagnostic(engine.id,"request","cooldown"); earliest = Math.min(earliest, error.until); failures.push(`${engine.id}:冷却中`); break; }
           const http = translationHTTPError(error);
           const status = http?.status;
@@ -184,6 +201,6 @@ export class TranslationRouter {
       }
     }
     const retry = Number.isFinite(earliest) ? `；最早冷却结束约 ${Math.max(1, Math.ceil((earliest - Date.now()) / 1000))} 秒后` : "";
-    throw new Error("翻译引擎均未成功：" + failures.join("；") + retry + "。");
+    throw new TranslationRouteError("翻译引擎均未成功：" + failures.join("；") + retry + "。", failures.length > 0 && rejectedTranslationOnly);
   }
 }

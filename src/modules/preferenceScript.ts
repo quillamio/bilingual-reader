@@ -15,7 +15,7 @@ import {
   getPDFExportLayout,
   getPDFSideRenderer,
   getLocalPDFURL, setLocalPDFURL, getLocalPDFToken, setLocalPDFToken, getLocalPDFEngine, setLocalPDFEngine,
-  getPDFExportProvider, setPDFExportProvider, getBelinKey, setBelinKey, getBelinModel, setBelinModel, getBelinOCR, setBelinOCR, getBelinLayout, setBelinLayout,
+  getPDFExportProvider, setPDFExportProvider, getBelinKey, setBelinKey, getBelinModel, setBelinModel, getBelinOCR, setBelinOCR,
   setPDFSideRenderer,
   setPDFExportLayout,
   getMaxCharsPerRequest,
@@ -415,7 +415,7 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
     if (docling) docling.hidden = native?.value !== "docling";
     for (const provider of CLOUD_PROVIDERS) {
       const section = getElement<HTMLElement>(doc, "bilingualreader-cloud-" + provider + "-section");
-      if (section) section.hidden = native?.value !== provider;
+      if (section && provider !== "paddleocr") section.hidden = native?.value !== provider;
     }
   };
   if (native) native.value = getNativePDFBackend();
@@ -454,7 +454,24 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
 
   const exportLayout = getElement<HTMLSelectElement>(doc, "bilingualreader-export-layout");
   if (exportLayout) exportLayout.value = getPDFExportLayout();
-  onPreferenceEdit(exportLayout, ({ value }) => setPDFExportLayout(value));
+  const refreshExportFields = () => {
+    const side = getPDFExportLayout() === "side-by-side";
+    const provider = getPDFExportProvider();
+    for (const [id, visible] of [
+      ["side-settings", side],
+      ["stacked-help", !side],
+      ["belin-section", side && provider === "belindoc"],
+      ["cloud-paddleocr-section", side && provider === "paddleocr"],
+      ["localpdf-section", side && provider === "localpdf"],
+    ] as const) {
+      const control = getElement<HTMLElement>(doc, "bilingualreader-" + id);
+      if (control) control.hidden = !visible;
+    }
+  };
+  onPreferenceEdit(exportLayout, ({ value }) => {
+    setPDFExportLayout(value);
+    refreshExportFields();
+  });
   const sideRenderer = getElement<HTMLSelectElement>(doc, "bilingualreader-side-renderer");
   if (sideRenderer) sideRenderer.value = getPDFSideRenderer();
   onPreferenceEdit(sideRenderer, ({ value }) => setPDFSideRenderer(value));
@@ -462,7 +479,11 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
   bindTextPreference(doc, "bilingualreader-belin-model", getBelinModel(), setBelinModel);
   const exportProvider = getElement<HTMLSelectElement>(doc, "bilingualreader-export-provider");
   if (exportProvider) exportProvider.value = getPDFExportProvider();
-  onPreferenceEdit(exportProvider, ({ value }) => setPDFExportProvider(value));
+  onPreferenceEdit(exportProvider, ({ value }) => {
+    setPDFExportProvider(value);
+    refreshExportFields();
+  });
+  refreshExportFields();
   bindTextPreference(doc,"bilingualreader-localpdf-url",getLocalPDFURL(),setLocalPDFURL);
   bindTextPreference(doc,"bilingualreader-localpdf-token",getLocalPDFToken(),setLocalPDFToken);
   const localEngine=getElement<HTMLSelectElement>(doc,"bilingualreader-localpdf-engine");
@@ -476,10 +497,6 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
   const belinOCR = getElement<HTMLSelectElement>(doc, "bilingualreader-belin-ocr");
   if (belinOCR) belinOCR.value = getBelinOCR();
   onPreferenceEdit(belinOCR, ({ value }) => setBelinOCR(value));
-  const belinLayout = getElement<HTMLSelectElement>(doc, "bilingualreader-belin-layout");
-  if (belinLayout) belinLayout.value = getBelinLayout();
-  onPreferenceEdit(belinLayout, ({ value }) => setBelinLayout(value));
-
   const allPages = getElement<HTMLInputElement>(doc, "bilingualreader-translate-all-pages");
   const nonReferences = getElement<HTMLInputElement>(doc, "bilingualreader-translate-non-references");
   const skipPages = getElement<HTMLInputElement>(doc, "bilingualreader-skip-last-pages");

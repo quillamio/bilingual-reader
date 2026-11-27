@@ -30,7 +30,7 @@ import { runParagraphPass } from "./translationCheckpoint";
 import { openTranslationCheckpoint, type ZoteroCheckpoint } from "./zoteroCheckpoint";
 import { CancellationToken } from "./cancellationToken";
 import { isScientificPreserveOnly, validScientificTranslation, splitScientificText, translateScientificRequest } from "./scientificText";
-import { TranslationRouter, TranslationCancelledError, translationHTTPError, type RouterCancellation } from "./translationRouter";
+import { TranslationRouter, TranslationCancelledError, TranslationRouteError, translationHTTPError, type RouterCancellation } from "./translationRouter";
 import { isBuiltInEngine, translateWithBuiltIn } from "./builtInTranslationServices";
 import { isManagedService, getServiceDefinition, assertServiceConfigured } from "./serviceCatalog";
 import { translateNativeParagraph } from "./nativeTranslation";
@@ -642,6 +642,7 @@ async function translateParagraphs(
     items: pendingIndexes,
     concurrency,
     maxConsecutiveFailures: maxErrors,
+    countsAsConsecutiveFailure: error => !(error instanceof TranslationRouteError && error.rejectedTranslationOnly),
     cancelled: () => cancellation.cancelled || !isCurrentRun(reader, generation, doc),
     isCancellation: error => isCancellationError(error) || isDeadObjectError(error),
     translate: async paragraphIndex => {
@@ -666,12 +667,16 @@ async function translateParagraphs(
         paragraph.block.textContent = response.text;
       }
     },
-    failure: paragraphIndex => {
+    failure: (paragraphIndex, error) => {
       const paragraph = paragraphs[paragraphIndex];
       checkpoint.record(paragraph.sourceText);
       if (paragraph.block?.parentNode) {
         paragraph.block.dataset.state = "error";
-        paragraph.block.textContent = "翻译失败：已保留任务记录，点击 🔄 补译。";
+        const reason = error instanceof TranslationRouteError ? error.message : "";
+        const suggestion = /(?:google|pdftranslate):HTTP 429/u.test(reason)
+          ? "可等待限流解除，或手动选择 Bing 后补译。"
+          : "检查翻译引擎后点击 🔄 补译。";
+        paragraph.block.textContent = reason ? reason + suggestion : "翻译失败。" + suggestion;
       }
     },
   });

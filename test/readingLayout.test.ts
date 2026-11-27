@@ -667,8 +667,8 @@ describe("native Zotero reading-mode highlight layout", function () {
       const previousFetch = win.fetch;
       const previousLayout = getPDFExportLayout();
       const preferences: Record<string,string> = {
-        "native.backend":"paddleocr", "native.cloud.paddleocr.key":"synthetic-paddle-token",
-        "engine":"bing", "export.provider":"local",
+        "native.backend":"pdfjs", "native.cloud.paddleocr.key":"synthetic-paddle-token",
+        "engine":"bing", "export.provider":"paddleocr",
       };
       const calls: string[] = [];
       const alerts: string[] = [];

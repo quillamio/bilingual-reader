@@ -96,7 +96,12 @@ export async function parsePaddleOCR(
       control.check();
       return parsePaddleJSONL(result, pageCount);
     }
-    if (status.state === "failed") throw new Error("PaddleOCR 解析任务失败，请查看服务历史。");
+    if (status.state === "failed") {
+      const statusCode = typeof status.errorMsg === "string"
+        ? /(?:状态码|HTTP(?: status)?)\s*[:：]?\s*([45]\d{2})\b/iu.exec(status.errorMsg)?.[1] : undefined;
+      const detail = statusCode ? "（OCR 服务 HTTP " + statusCode + "）" : "";
+      throw new Error("PaddleOCR 解析任务失败" + detail + "。请查看服务历史。");
+    }
     if (!["pending", "running"].includes(status.state)) throw new Error("PaddleOCR 返回未知任务状态。");
     await control.wait(Math.max(0, Math.min(delay, deadline - Date.now())));
     delay = Math.min(15000, Math.round(delay * 1.5));

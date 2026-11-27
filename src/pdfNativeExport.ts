@@ -9,7 +9,7 @@ import { saveCachedTranslation } from "./translationCache";
 import { runParagraphPass } from "./translationCheckpoint";
 import { openTranslationCheckpoint } from "./zoteroCheckpoint";
 import { translateTextRouted, loadRoutedCachedResponse } from "./bilingualReader";
-import { TranslationCancelledError } from "./translationRouter";
+import { TranslationRouteError, TranslationCancelledError } from "./translationRouter";
 import { isScientificPreserveOnly, validScientificTranslation, splitScientificText } from "./scientificText";
 import { printHTMLToPDF, importExportedPDF } from "./readerUI";
 import { PDFPrintTimeoutError } from "./pdfExportUtils";
@@ -112,6 +112,7 @@ export async function translateNativeDocument(
     await runParagraphPass({
       items: pending,
       maxConsecutiveFailures: getMaxConsecutiveErrors(),
+      countsAsConsecutiveFailure: error => !(error instanceof TranslationRouteError && error.rejectedTranslationOnly),
       cancelled: () => Boolean(isCancelled?.() || task?.cancelled),
       isCancellation: error => error instanceof PDFExportCancelledError || error instanceof TranslationCancelledError,
       translate: async block => {
@@ -312,7 +313,7 @@ export async function saveSideBySidePDF(
 /** Export text parsed by the selected engine while preserving original artwork. */
 export async function exportNativePDFBilingual(
   reader: any, button: HTMLButtonElement | null = null, fallbackReading?: MinerUReadingResult,
-  layout: PDFExportLayout = "stacked", task?: PDFExportTask,
+  layout: PDFExportLayout = "stacked", task?: PDFExportTask, selectedParser = getNativePDFBackend(),
 ): Promise<void> {
   if (!reader || typeof reader !== "object" || active.has(reader)) return;
   active.add(reader);
@@ -336,7 +337,7 @@ export async function exportNativePDFBilingual(
       : "将导出按段落排列的上下对照译文。";
     if (!confirm(reader, message + "\n" + outputDescription + "\n\n继续？")) return;
 
-    const provider = fallbackReading ? "mineru" : getNativePDFBackend();
+    const provider = fallbackReading ? "mineru" : selectedParser;
     let parsed = fallbackReading?.document;
     let physical: NativeDocument | undefined;
     if ((!parsed || sideBySide) && handle) {

@@ -109,8 +109,8 @@ describe("startup", function () {
           ?.href,
         "https://github.com/quillamio/bilingual-reader",
       );
-      assert.include(win?.document.getElementById("bilingualreader-github-link")?.parentElement?.textContent,
-        "欢迎大家 Star ⭐️");
+      assert.equal(win?.document.getElementById("bilingualreader-github-link")?.textContent?.trim(),
+        "项目与使用说明");
     } finally {
       (Zotero as any).PDFTranslate = previousPDFTranslate;
       win?.close();
@@ -445,6 +445,46 @@ describe("startup", function () {
       for (const [index, key] of keys.entries()) {
         if (previous[index] === undefined) Zotero.Prefs.clear(prefix + key, true);
         else Zotero.Prefs.set(prefix + key, previous[index], true);
+      }
+    }
+  });
+
+  it("defaults to Zotero reading and shows only the selected side-by-side provider settings", async function () {
+    this.timeout(10000);
+    const prefix = "extensions.zotero.bilingualreader.";
+    const keys = ["engine", "export.layout", "export.provider"];
+    const previous = keys.map(key => Zotero.Prefs.get(prefix + key, true));
+    for (const key of keys) Zotero.Prefs.clear(prefix + key, true);
+    const win = Zotero.Utilities.Internal.openPreferences("bilingual-reader-preferences")!;
+    const control = (id: string) => win.document.getElementById("bilingualreader-" + id) as HTMLSelectElement;
+    const edit = (id: string, value: string) => {
+      const field = control(id);
+      field.value = value;
+      field.dispatchEvent(new win.Event("change"));
+    };
+    try {
+      for (let i = 0; i < 100 && control("settings-root")?.dataset.initialized !== "true"; i++) {
+        await Zotero.Promise.delay(50);
+      }
+      assert.equal(control("engine").value, "pdftranslate");
+      assert.equal(control("export-layout").value, "stacked");
+      assert.isTrue(control("side-settings").hidden);
+      edit("export-layout", "side-by-side");
+      assert.isFalse(control("side-settings").hidden);
+      const providers = {belindoc:"belin-section",paddleocr:"cloud-paddleocr-section",localpdf:"localpdf-section"};
+      for (const [provider, section] of Object.entries(providers)) {
+        edit("export-provider",provider);
+        assert.equal(Zotero.Prefs.get(prefix + "export.provider", true),provider);
+        for (const id of Object.values(providers)) assert.equal(control(id).hidden,id!==section);
+      }
+      edit("export-layout","stacked");
+      assert.isTrue(control("side-settings").hidden);
+      assert.equal(Zotero.Prefs.get(prefix + "export.provider", true),"localpdf");
+    } finally {
+      win.close();
+      for (const [index,key] of keys.entries()) {
+        if (previous[index] === undefined) Zotero.Prefs.clear(prefix + key,true);
+        else Zotero.Prefs.set(prefix + key,previous[index],true);
       }
     }
   });

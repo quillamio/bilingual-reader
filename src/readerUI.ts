@@ -510,20 +510,26 @@ function getReadingTranslationPages(reader: any, doc: Document): PositionedPDFPa
 
 export async function exportBilingualPDF(reader: any, button: HTMLButtonElement | null = null, task?: PDFExportTask): Promise<void> {
   task?.throwIfCancelled();
-  if (getPDFExportProvider() === "localpdf") {
+  const layout = getPDFExportLayout();
+  const provider = layout === "side-by-side" ? getPDFExportProvider() : "local";
+  if (provider === "localpdf") {
     const { exportLocalPDF } = await import("./localPDFExport");
     await exportLocalPDF(reader, button, task);
     return;
   }
-  if (getPDFExportProvider() === "belindoc") {
+  if (provider === "belindoc") {
     const { exportBelinDoc } = await import("./belinDocExport");
-    await exportBelinDoc(reader, button, task);
+    await exportBelinDoc(reader, button, task, "side-by-side");
+    return;
+  }
+  if (provider === "paddleocr") {
+    const { exportNativePDFBilingual } = await import("./pdfNativeExport");
+    await exportNativePDFBilingual(reader, button, undefined, layout, task, "paddleocr");
     return;
   }
   const { hasMinerUReadingFallback, getMinerUReadingResult } = await import("./pdfNativeReadingPanel");
   task?.throwIfCancelled();
   const fallback = getMinerUReadingResult(reader);
-  const layout = getPDFExportLayout();
   if (hasMinerUReadingFallback(reader) && !fallback) {
     showMessage(reader, "MinerU 双语阅读尚无可导出的译文。请等到翻译完成。");
     return;
@@ -531,7 +537,7 @@ export async function exportBilingualPDF(reader: any, button: HTMLButtonElement 
   const doc = getSDTDocument(reader);
   const pages = layout === "side-by-side" && doc && getNativePDFBackend() === "pdfjs"
     ? getReadingTranslationPages(reader, doc) : null;
-  if (fallback || getNativePDFBackend() === "paddleocr" || (layout === "side-by-side" && !pages)) {
+  if (fallback || (layout === "side-by-side" && !pages)) {
     const { exportNativePDFBilingual } = await import("./pdfNativeExport");
     await exportNativePDFBilingual(reader, button, fallback, layout, task);
     return;
@@ -667,7 +673,7 @@ export function renderReaderExportButton(event: any): void {
           button.textContent = "⏹️";
           button.title = "正在导出，点击停止";
           button.setAttribute("aria-label", button.title);
-          const provider = getPDFExportProvider();
+          const provider = getPDFExportLayout() === "side-by-side" ? getPDFExportProvider() : "local";
           recordDiagnostic(provider,"export","start");
           void exportBilingualPDF(reader, button, task).catch(error => {
             recordDiagnostic(provider,"export",task.cancelled?"cancelled":"failure");

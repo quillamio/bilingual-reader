@@ -20,12 +20,12 @@ describe("BelinDoc export", function () {
     try {
       const original = await PDFDocument.create(), translated = await PDFDocument.create();
       original.addPage([612,792]).drawText("Synthetic source page");
-      translated.addPage([1224,792]).drawText("Synthetic translated output");
+      translated.addPage([612,792]).drawText("Synthetic translated output");
       const [sourceBytes, translatedBytes] = await Promise.all([original.save(), translated.save()]);
       await writePDFFile(source, sourceBytes);
       const item = await Zotero.Attachments.importFromFile({ file:source, parentItemID:parent.id });
       const prefs: Record<string,string> = {
-        "export.provider":"belindoc", "belindoc.key":"ft_synthetic", "belindoc.model":"mock",
+        "export.provider":"belindoc", "export.layout":"side-by-side", "belindoc.key":"ft_synthetic", "belindoc.model":"mock",
         "belindoc.ocr":"off", "belindoc.layout":"side-by-side",
       };
       let submitted = 0, uploaded = 0, confirmations = 0, filename = "";
@@ -58,7 +58,7 @@ describe("BelinDoc export", function () {
             data = {records:[{sourceFileName:filename,batchNo:null,status:3,translateOrderNo:"synthetic-order"}]};
             break;
           case "getTranslateS3DownloadUrl":
-            assert.deepEqual(payload,{translateOrderNo:"synthetic-order",urlType:3});
+            assert.deepEqual(payload,{translateOrderNo:"synthetic-order",urlType:2});
             return {status:200,response:"event:[DONE]\ndata:"+JSON.stringify({translateOrderNo:"synthetic-order",url:output})+"\n\n"};
           default: assert.fail("Unexpected BelinDoc endpoint");
         }
@@ -91,7 +91,10 @@ describe("BelinDoc export", function () {
       assert.include(String(saved.getField("title")),"BelinDoc 左右对照");
       assert.equal(saved.attachmentContentType,"application/pdf");
       const path = (Zotero.File as any).pathToFile(await saved.getFilePathAsync());
-      assert.deepEqual(await readPDFFile(path),translatedBytes);
+      const paired = await PDFDocument.load(await readPDFFile(path));
+      assert.equal(paired.getPageCount(), 1);
+      assert.isAbove(paired.getPage(0).getWidth(), 1200);
+      assert.deepEqual(await readPDFFile((Zotero.File as any).pathToFile(await item.getFilePathAsync())), sourceBytes);
     } finally {
       Zotero.Prefs.get = originalGet;
       Zotero.HTTP.request = originalRequest;

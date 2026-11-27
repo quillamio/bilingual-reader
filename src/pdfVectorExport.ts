@@ -139,3 +139,23 @@ export async function composeSideBySidePDF(
   }
   return bytes;
 }
+
+/** Pair a whole translated document with the original in source-page order. */
+export async function pairTranslatedPDF(
+  original: Uint8Array, translated: PDFDocument, count: number, task?: PDFExportTask,
+): Promise<Uint8Array> {
+  if (translated.getPageCount() !== count) {
+    throw new Error("译文页数与原始 PDF 不一致，无法可靠左右配对。");
+  }
+  const { PDFDocument } = await import("pdf-lib");
+  async function* pages() {
+    for (let pageIndex = 0; pageIndex < count; pageIndex++) {
+      task?.throwIfCancelled();
+      const result = await PDFDocument.create();
+      const [page] = await result.copyPages(translated, [pageIndex]);
+      result.addPage(page);
+      yield { pageIndex, bytes: await result.save() };
+    }
+  }
+  return composeSideBySidePDF(original, pages(), count, task);
+}
