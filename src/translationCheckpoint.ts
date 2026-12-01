@@ -1,5 +1,6 @@
 /** Local, versioned paragraph checkpoints; pending work is reconstructed from the current document. */
 export type CheckpointEntry = { source: string; scope: string; attempts: number; state: "done" | "failed"; text?: string; tag?: string };
+type CheckpointUpdate = { source: string; result?: { text: string; tag: string } };
 export interface CheckpointBackend { read(key: string): string | undefined; write(key: string, value: string): void; }
 const MAX_CHARS = 2_000_000;
 export function checkpointIdentity(libraryID: number, itemKey: string, itemID: number): string {
@@ -10,38 +11,67 @@ export class TranslationCheckpoint {
   private readonly identity: string;
   private readonly scope: string;
   private readonly backend: CheckpointBackend;
+  private raw?: string;
+  private entries: CheckpointEntry[] = [];
+  private positions = new Map<string, number>();
   constructor(backend: CheckpointBackend, identity: string, scope: string) {
     this.backend = backend; this.identity = identity; this.scope = scope;
     this.key = "document." + encodeURIComponent(identity);
   }
   private read(): CheckpointEntry[] {
     const raw = this.backend.read(this.key);
-    if (!raw) return [];
+    if (raw === this.raw) return this.entries;
+    let entries: CheckpointEntry[] = [];
     try {
-      const parsed = JSON.parse(raw);
-      if (parsed.version !== 1 || parsed.identity !== this.identity || !Array.isArray(parsed.entries)) return [];
-      return parsed.entries.filter((e: any) => e && typeof e.source === "string" && typeof e.scope === "string" &&
-        Number.isInteger(e.attempts) && e.attempts >= 0 && (e.state === "failed" ||
-          (e.state === "done" && typeof e.text === "string" && typeof e.tag === "string")));
-    } catch (_) { return []; }
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.version === 1 && parsed.identity === this.identity && Array.isArray(parsed.entries)) {
+        entries = parsed.entries.filter((e: any) => e && typeof e.source === "string" && typeof e.scope === "string" &&
+          Number.isInteger(e.attempts) && e.attempts >= 0 && (e.state === "failed" ||
+            (e.state === "done" && typeof e.text === "string" && typeof e.tag === "string")));
+      }
+    } catch (_) { /* A corrupt record is replaced on the next write. */ }
+    this.remember(raw, entries);
+    return entries;
+  }
+  private remember(raw: string | undefined, entries: CheckpointEntry[]): void {
+    this.raw = raw;
+    this.entries = entries;
+    this.positions.clear();
+    for (const [index, entry] of entries.entries()) {
+      if (entry.scope === this.scope && !this.positions.has(entry.source)) this.positions.set(entry.source, index);
+    }
   }
   get(source: string, valid: (text: string) => boolean): CheckpointEntry | undefined {
-    const entry = this.read().find(e => e.source === source && e.scope === this.scope);
+    const entries = this.read();
+    const entry = entries[this.positions.get(source) ?? -1];
     if (entry?.state === "done" && !valid(entry.text || "")) return undefined;
     return entry;
   }
   record(source: string, result?: { text: string; tag: string }): void {
-    const entries = this.read();
-    const i = entries.findIndex(e => e.source === source && e.scope === this.scope);
-    const old = entries[i];
-    // Concurrent runs must not replace a completed paragraph with a late failure.
-    if (!result && old?.state === "done") return;
-    const entry: CheckpointEntry = { source, scope: this.scope, attempts: (old?.attempts || 0) + 1,
-      state: result ? "done" : "failed", ...(result || {}) };
-    if (i >= 0) entries[i] = entry; else entries.push(entry);
+    this.recordMany([{ source, result }]);
+  }
+  recordMany(updates: readonly CheckpointUpdate[]): void {
+    const entries = this.read().slice();
+    const positions = new Map(this.positions);
+    let changed = false;
+    for (const { source, result } of updates) {
+      const index = positions.get(source);
+      const old = index === undefined ? undefined : entries[index];
+      // Concurrent runs must not replace a completed paragraph with a late failure.
+      if (!result && old?.state === "done") continue;
+      const entry: CheckpointEntry = { source, scope: this.scope, attempts: (old?.attempts || 0) + 1,
+        state: result ? "done" : "failed", ...(result || {}) };
+      if (index === undefined) {
+        positions.set(source, entries.length);
+        entries.push(entry);
+      } else entries[index] = entry;
+      changed = true;
+    }
+    if (!changed) return;
     const payload = JSON.stringify({ version: 1, identity: this.identity, entries });
     if (payload.length > MAX_CHARS) throw new Error("当前附件断点记录超过容量限制。");
     this.backend.write(this.key, payload);
+    this.remember(payload, entries);
   }
 }
 export interface ParagraphPassOptions<T, R> {
@@ -53,6 +83,7 @@ export interface ParagraphPassOptions<T, R> {
   isCancellation: (error: unknown) => boolean;
   maxConsecutiveFailures: number;
   countsAsConsecutiveFailure?: (error: unknown) => boolean;
+  shouldRetry?: (error: unknown) => boolean;
   concurrency?: number;
   progress?: (done: number, total: number, failed: number, paused: boolean) => void;
 }
@@ -60,6 +91,7 @@ export interface ParagraphPassOptions<T, R> {
 export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>): Promise<{ done: number; failed: number; pending: number; paused: boolean }> {
   let done = 0, streak = 0, paused = false;
   const failed = new Set<T>();
+  const retryable = new Set<T>();
   const check = () => { if (options.cancelled()) throw new Error("翻译任务已取消。"); };
   const report = () => options.progress?.(done, options.items.length, failed.size, paused);
   async function pass(items: T[]): Promise<void> {
@@ -74,6 +106,7 @@ export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>
         catch (error) {
           if (options.cancelled() || options.isCancellation(error)) throw error;
           failed.add(item);
+          if (options.shouldRetry?.(error) !== false) retryable.add(item);
           options.failure(item, error);
           if (options.countsAsConsecutiveFailure?.(error) === false) streak = 0;
           else if (++streak >= Math.max(1, options.maxConsecutiveFailures)) paused = true;
@@ -93,7 +126,7 @@ export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>
   }
   check(); report();
   await pass(options.items);
-  if (!paused && done > 0 && failed.size) await pass([...failed]);
+  if (!paused && done > 0 && retryable.size) await pass([...retryable]);
   report();
   return { done, failed: failed.size, pending: options.items.length - done - failed.size, paused };
 }

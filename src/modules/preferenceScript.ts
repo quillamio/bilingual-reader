@@ -1,4 +1,3 @@
-import { getDiagnosticReport, clearDiagnostics } from "../taskDiagnostics";
 import {
   DEFAULT_OLLAMA_MODEL,
   DEFAULT_SKIP_LAST_PAGES,
@@ -8,16 +7,10 @@ import {
   setTranslateAllPages,
   DEFAULT_OLLAMA_URL,
   getEngine,
-  getFreeFallbackEnabled,
-  setFreeFallbackEnabled,
-  getFreeFallbackOrder,
-  setFreeFallbackOrder,
-  getPDFExportLayout,
-  getPDFSideRenderer,
-  getLocalPDFURL, setLocalPDFURL, getLocalPDFToken, setLocalPDFToken, getLocalPDFEngine, setLocalPDFEngine,
-  getPDFExportProvider, setPDFExportProvider, getBelinKey, setBelinKey, getBelinModel, setBelinModel, getBelinOCR, setBelinOCR,
-  setPDFSideRenderer,
-  setPDFExportLayout,
+  getFreeRotation,
+  setFreeRotation,
+  getBelinKey,
+  setBelinKey,
   getMaxCharsPerRequest,
   getMaxBatchParagraphs,
   getMaxConcurrent,
@@ -38,8 +31,8 @@ import {
   setRequestTimeoutMs,
   setSkipLastPages,
 } from "../settings";
-import { clearTranslationCache, enforceTranslationCacheLimit, getTranslationCacheStats } from "../translationCache";
-import { clearTranslationCheckpoints, getCheckpointDocumentCount, getCheckpointEnabled, setCheckpointEnabled } from "../zoteroCheckpoint";
+import { enforceTranslationCacheLimit } from "../translationCache";
+import { getCheckpointEnabled, setCheckpointEnabled } from "../zoteroCheckpoint";
 import {
   SERVICE_CATALOG,
   getServiceDefinition,
@@ -49,15 +42,10 @@ import {
   isManagedService,
 } from "../serviceCatalog";
 import { translateNativeParagraph } from "../nativeTranslation";
-import {
-  getNativePDFBackend, setNativePDFBackend, getDoclingEndpoint, setDoclingEndpoint,
-  checkDoclingConnection,
-} from "../pdfNativeDocling";
-import { isCloudParser } from "../pdfCloudModel";
-import { checkMinerUConnection, getCloudKey, getCloudModel, setCloudKey, setCloudModel } from "../pdfCloudParsers";
+import { getCloudKey, setCloudKey } from "../pdfCloudParsers";
 
-
-const CLOUD_PROVIDERS = ["mineru", "mistral", "llamaparse", "doc2x", "mathpix", "paddleocr"] as const;
+import { checkBelinConnection } from "../belinDocClient";
+import { checkPaddleConnection } from "../paddleOCRClient";
 
 const PROJECT_URL = "https://github.com/quillamio/bilingual-reader";
 
@@ -126,6 +114,64 @@ function bindTextPreference(
   onPreferenceEdit(input, (control) => save(control.value));
 }
 
+async function requestCredentialProbe(
+  method: "GET" | "POST" | "PUT", url: string, headers: Record<string, string>, body?: string | ArrayBuffer,
+) {
+  try {
+    const result = await Zotero.HTTP.request(method, url, {
+      headers, body: body instanceof ArrayBuffer ? new Uint8Array(body) : body,
+      responseType: "json", timeout: 12000, successCodes: false, followRedirects: false,
+      noCache: true, debug: false, errorDelayMax: 0,
+    });
+    return { status: result.status, response: result.response };
+  } catch (error: any) {
+    const status = Number(error?.status || error?.xmlhttp?.status);
+    throw new Error(status >= 400 && status < 600 ? `服务返回 HTTP ${status}。` : "连接超时或网络异常。");
+  }
+}
+
+function bindCloudCredential(
+  doc: Document, name: string, field: string, get: () => string, save: (value: string) => void,
+  check: (value: string) => Promise<void>,
+): void {
+  const input = getElement<HTMLInputElement>(doc, "bilingualreader-" + field);
+  const saveButton = getElement<HTMLButtonElement>(doc, "bilingualreader-" + name + "-save");
+  const testButton = getElement<HTMLButtonElement>(doc, "bilingualreader-" + name + "-test");
+  const status = getElement(doc, "bilingualreader-" + name + "-status");
+  if (!input || !testButton || !status) return;
+  input.value = get();
+  input.addEventListener("input", () => setFeedback(doc, name));
+  saveButton?.addEventListener("click", () => {
+    const value = input.value.trim();
+    try {
+      save(value);
+      input.value = value;
+      setFeedback(doc, name, value ? "已保存" : "已清除", "success");
+    } catch (_) {
+      setFeedback(doc, name, "无法保存，请重试。", "error");
+    }
+  });
+  testButton.addEventListener("click", async () => {
+    const value = input.value.trim();
+    if (!value) {
+      setFeedback(doc, name, "请先填写 API 凭据。", "error");
+      return;
+    }
+    if (testButton.disabled) return;
+    testButton.disabled = true;
+    setFeedback(doc, name, "正在测试…", "pending");
+    const stillTesting = () => input.value.trim() === value && status.dataset.state === "pending";
+    try {
+      await check(value);
+      if (stillTesting()) setFeedback(doc, name, value === get() ? "连接成功" : "连接成功 · 点击保存应用", "success");
+    } catch (error) {
+      if (stillTesting()) setFeedback(doc, name, "测试失败 · " + (error as Error).message, "error");
+    } finally {
+      testButton.disabled = false;
+    }
+  });
+}
+
 function updateBackendVisibility(doc: Document): void {
   const engine = getElement<HTMLSelectElement>(doc, "bilingualreader-engine")?.value;
   const pdfSection = getElement<HTMLElement>(doc, "bilingualreader-pdftranslate-section");
@@ -164,7 +210,7 @@ function renderServiceSelector(doc: Document): void {
     for (const service of SERVICE_CATALOG.filter((item) => item.group === group)) {
       const option = html(doc, "option") as HTMLOptionElement;
       option.value = service.id;
-      option.textContent = service.help ? service.label + " · 不推荐" : service.label;
+      option.textContent = service.label;
       optgroup.append(option);
     }
     select.append(optgroup);
@@ -257,45 +303,6 @@ async function testSelectedService(doc: Document): Promise<void> {
   }
 }
 
-async function testMinerU(doc: Document): Promise<void> {
-  const button = getElement<HTMLButtonElement>(doc, "bilingualreader-test-mineru");
-  const status = getElement<HTMLElement>(doc, "bilingualreader-mineru-status");
-  if (!button || button.disabled) return;
-  button.disabled = true;
-  setFeedback(doc, "mineru", "正在验证…", "pending");
-  try {
-    await checkMinerUConnection();
-    if (status?.dataset.state === "pending") {
-      setFeedback(doc, "mineru", "验证成功 · MinerU 已返回上传地址", "success");
-    }
-  } catch (error) {
-    if (status?.dataset.state === "pending") {
-      setFeedback(doc, "mineru", "验证失败 · " + (error as Error).message, "error");
-    }
-  } finally {
-    button.disabled = false;
-  }
-}
-
-async function testDocling(doc: Document): Promise<void> {
-  const button = getElement<HTMLButtonElement>(doc, "bilingualreader-test-docling");
-  if (button?.disabled) return;
-  if (button) button.disabled = true;
-  try {
-    const url = getElement<HTMLInputElement>(
-      doc, "bilingualreader-docling-url",
-    )?.value || getDoclingEndpoint();
-    setFeedback(doc, "docling", "正在测试…", "pending");
-    const connected = await checkDoclingConnection(url);
-    setFeedback(doc, "docling", connected ? "连接成功" : "响应格式无效",
-      connected ? "success" : "error");
-  } catch (error: any) {
-    setFeedback(doc, "docling", "连接失败 · " + String(error?.message || error), "error");
-  } finally {
-    if (button) button.disabled = false;
-  }
-}
-
 async function testOllama(doc: Document): Promise<void> {
   const url = (
     getElement<HTMLInputElement>(doc, "bilingualreader-ollama-url")?.value || DEFAULT_OLLAMA_URL
@@ -339,22 +346,6 @@ async function testOllama(doc: Document): Promise<void> {
   } finally {
     if (button) button.disabled = false;
   }
-}
-
-function updateCacheStatus(doc: Document): void {
-  const status = getElement<HTMLElement>(doc, "bilingualreader-cache-status");
-  if (!status) return;
-  const stats = getTranslationCacheStats();
-  const sizeMiB = ((stats.chars * 2) / (1024 * 1024)).toFixed(1);
-  status.textContent = `缓存 ${stats.entries} 段，约 ${sizeMiB} MiB（按 UTF-16 估算）；断点记录 ${getCheckpointDocumentCount()} 个附件。`;
-}
-
-function clearCache(doc: Document): void {
-  const removed = clearTranslationCache();
-  const checkpoints = clearTranslationCheckpoints();
-  const sizeMiB = ((removed.chars * 2) / (1024 * 1024)).toFixed(1);
-  setStatus(doc, `已清除 ${removed.entries} 个缓存项，约 ${sizeMiB} MiB，以及 ${checkpoints} 个附件的断点记录。`);
-  updateCacheStatus(doc);
 }
 
 function updatePDFTranslateStatus(doc: Document): void {
@@ -404,45 +395,6 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
     setFeedback(doc, "engine");
   });
 
-  const fallbackEnabled = getElement<HTMLInputElement>(doc, "bilingualreader-fallback-enabled");
-  if (fallbackEnabled) fallbackEnabled.checked = getFreeFallbackEnabled();
-  onPreferenceEdit(fallbackEnabled, control => setFreeFallbackEnabled(control.checked));
-  bindTextPreference(doc, "bilingualreader-fallback-order", getFreeFallbackOrder(), setFreeFallbackOrder);
-
-  const native = getElement<HTMLSelectElement>(doc, "bilingualreader-native-backend");
-  const refreshParserFields = () => {
-    const docling = getElement<HTMLElement>(doc, "bilingualreader-docling-section");
-    if (docling) docling.hidden = native?.value !== "docling";
-    for (const provider of CLOUD_PROVIDERS) {
-      const section = getElement<HTMLElement>(doc, "bilingualreader-cloud-" + provider + "-section");
-      if (section && provider !== "paddleocr") section.hidden = native?.value !== provider;
-    }
-  };
-  if (native) native.value = getNativePDFBackend();
-  onPreferenceEdit(native, ({ value }) => {
-    setNativePDFBackend(value === "docling" || isCloudParser(value) ? value : "pdfjs");
-    refreshParserFields();
-  });
-  refreshParserFields();
-  for (const provider of CLOUD_PROVIDERS) {
-    bindTextPreference(doc, "bilingualreader-cloud-" + provider + "-key",
-      getCloudKey(provider), (value) => {
-        const key = value.trim();
-        if (key === getCloudKey(provider)) return;
-        setCloudKey(provider, key);
-        if (provider === "mineru") {
-          setFeedback(doc, "mineru", key ? "Token 已自动保存 · 可点击验证" : "Token 已清除");
-        }
-      });
-    bindTextPreference(doc, "bilingualreader-cloud-" + provider + "-model",
-      getCloudModel(provider), (value) => {
-        if (value.trim() === getCloudModel(provider)) return;
-        setCloudModel(provider, value);
-        if (provider === "mineru") setFeedback(doc, "mineru", "模型已自动保存 · 可点击验证");
-      });
-  }
-
-  bindTextPreference(doc, "bilingualreader-docling-url", getDoclingEndpoint(), setDoclingEndpoint);
   bindTextPreference(doc, "bilingualreader-ollama-url", getOllamaURL(), (value) => {
     if (value !== getOllamaURL()) setFeedback(doc, "engine");
     setOllamaURL(value);
@@ -452,51 +404,15 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
     setOllamaModel(value);
   });
 
-  const exportLayout = getElement<HTMLSelectElement>(doc, "bilingualreader-export-layout");
-  if (exportLayout) exportLayout.value = getPDFExportLayout();
-  const refreshExportFields = () => {
-    const side = getPDFExportLayout() === "side-by-side";
-    const provider = getPDFExportProvider();
-    for (const [id, visible] of [
-      ["side-settings", side],
-      ["stacked-help", !side],
-      ["belin-section", side && provider === "belindoc"],
-      ["cloud-paddleocr-section", side && provider === "paddleocr"],
-      ["localpdf-section", side && provider === "localpdf"],
-    ] as const) {
-      const control = getElement<HTMLElement>(doc, "bilingualreader-" + id);
-      if (control) control.hidden = !visible;
-    }
-  };
-  onPreferenceEdit(exportLayout, ({ value }) => {
-    setPDFExportLayout(value);
-    refreshExportFields();
-  });
-  const sideRenderer = getElement<HTMLSelectElement>(doc, "bilingualreader-side-renderer");
-  if (sideRenderer) sideRenderer.value = getPDFSideRenderer();
-  onPreferenceEdit(sideRenderer, ({ value }) => setPDFSideRenderer(value));
-  bindTextPreference(doc, "bilingualreader-belin-key", getBelinKey(), setBelinKey);
-  bindTextPreference(doc, "bilingualreader-belin-model", getBelinModel(), setBelinModel);
-  const exportProvider = getElement<HTMLSelectElement>(doc, "bilingualreader-export-provider");
-  if (exportProvider) exportProvider.value = getPDFExportProvider();
-  onPreferenceEdit(exportProvider, ({ value }) => {
-    setPDFExportProvider(value);
-    refreshExportFields();
-  });
-  refreshExportFields();
-  bindTextPreference(doc,"bilingualreader-localpdf-url",getLocalPDFURL(),setLocalPDFURL);
-  bindTextPreference(doc,"bilingualreader-localpdf-token",getLocalPDFToken(),setLocalPDFToken);
-  const localEngine=getElement<HTMLSelectElement>(doc,"bilingualreader-localpdf-engine");
-  if(localEngine)localEngine.value=getLocalPDFEngine();
-  onPreferenceEdit(localEngine,({value})=>setLocalPDFEngine(value));
-  const diag=getElement<HTMLTextAreaElement>(doc,"bilingualreader-diagnostic-report");
-  const refreshDiag=()=>{if(diag)diag.value=getDiagnosticReport();};
-  getElement<HTMLButtonElement>(doc,"bilingualreader-diagnostic-refresh")?.addEventListener("click",refreshDiag);
-  getElement<HTMLButtonElement>(doc,"bilingualreader-diagnostic-clear")?.addEventListener("click",()=>{clearDiagnostics();refreshDiag();});
-  refreshDiag();
-  const belinOCR = getElement<HTMLSelectElement>(doc, "bilingualreader-belin-ocr");
-  if (belinOCR) belinOCR.value = getBelinOCR();
-  onPreferenceEdit(belinOCR, ({ value }) => setBelinOCR(value));
+  bindCloudCredential(doc, "belin", "belin-key", getBelinKey, setBelinKey,
+    key => checkBelinConnection(async (method, url, headers, body) => {
+      const result = await requestCredentialProbe(method, url, headers, body);
+      if (result.status !== 200) throw new Error(`BelinDoc 服务返回 HTTP ${result.status}。`);
+      return result.response;
+    }, key));
+  bindCloudCredential(doc, "paddleocr", "cloud-paddleocr-key", () => getCloudKey("paddleocr"),
+    value => setCloudKey("paddleocr", value), key => checkPaddleConnection(key,
+      Zotero.getMainWindow().crypto.randomUUID(), (url, headers) => requestCredentialProbe("GET", url, headers)));
   const allPages = getElement<HTMLInputElement>(doc, "bilingualreader-translate-all-pages");
   const nonReferences = getElement<HTMLInputElement>(doc, "bilingualreader-translate-non-references");
   const skipPages = getElement<HTMLInputElement>(doc, "bilingualreader-skip-last-pages");
@@ -521,7 +437,6 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
       if (getCacheMaxEntries() === count) return;
       setCacheMaxEntries(count);
       enforceTranslationCacheLimit();
-      updateCacheStatus(doc);
     }],
     ["max-concurrent", getMaxConcurrent, setMaxConcurrent],
     ["request-gap", getRequestGapMs, setRequestGapMs],
@@ -542,47 +457,30 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
     }, id !== "cache-max-entries");
   }
 
+  const freeRotation = getElement<HTMLInputElement>(doc, "bilingualreader-free-rotation");
+  if (freeRotation) freeRotation.checked = getFreeRotation();
+  onPreferenceEdit(freeRotation, control => setFreeRotation(control.checked));
+
   const checkpointEnabled = getElement<HTMLInputElement>(doc, "bilingualreader-checkpoint-enabled");
   if (checkpointEnabled) checkpointEnabled.checked = getCheckpointEnabled();
   onPreferenceEdit(checkpointEnabled, control => setCheckpointEnabled(control.checked));
   updateBackendVisibility(doc);
   updatePDFTranslateStatus(doc);
-  updateCacheStatus(doc);
   registerExternalLink(doc, "bilingualreader-github-link", PROJECT_URL);
-  registerExternalLink(doc, "bilingualreader-mineru-link",
-    "https://mineru.net/apiManage/docs?openApplyModal=true");
   const dictionaryNote = getElement<HTMLElement>(doc, "bilingualreader-dictionary-note");
   if (dictionaryNote) {
     dictionaryNote.textContent = "词典类服务仅支持查词：" +
-      DICTIONARY_ONLY_SERVICES.map((name) => name + "（不推荐）").join("、") + "。";
+      DICTIONARY_ONLY_SERVICES.join("、") + "。";
   }
-  if (getCloudKey("mineru")) setFeedback(doc, "mineru", "已保存 Token · 可点击验证");
-
-  getElement<HTMLButtonElement>(doc, "bilingualreader-test-mineru")?.addEventListener(
-    "click", () => { void testMinerU(doc); },
-  );
-
   getElement<HTMLButtonElement>(doc, "bilingualreader-test-service")?.addEventListener(
     "click",
     () => { void testSelectedService(doc); },
-  );
-
-  getElement<HTMLButtonElement>(doc, "bilingualreader-test-docling")?.addEventListener(
-    "click",
-    () => { void testDocling(doc); },
   );
 
   getElement<HTMLButtonElement>(doc, "bilingualreader-test-ollama")?.addEventListener(
     "click",
     () => {
       void testOllama(doc);
-    },
-  );
-
-  getElement<HTMLButtonElement>(doc, "bilingualreader-clear-cache")?.addEventListener(
-    "click",
-    () => {
-      try { clearCache(doc); } catch (_) { setStatus(doc, "部分本地记录清除失败，请重试。"); }
     },
   );
 }

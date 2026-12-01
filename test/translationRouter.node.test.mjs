@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TranslationRouter, TranslationHTTPError, TranslationCancelledError, parseRetryAfter, translationHTTPError, normalizeFallbackOrder, providerGroup } from "../src/translationRouter.ts";
+import { TranslationRouter, TranslationHTTPError, TranslationServiceNotice, TranslationCancelledError, parseRetryAfter, translationHTTPError, normalizeFallbackOrder, providerGroup } from "../src/translationRouter.ts";
 const engines = (...ids) => ids.map(id => ({ id, group: providerGroup(id), gapMs: 0 }));
 const run = (router, ids, request, extra = {}) => router.translate({ engines: engines(...ids), timeoutMs: 150, request, validate: value => Boolean(value), ...extra });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -58,6 +58,26 @@ test("same provider serializes requests and respects spacing", async () => {
   await Promise.all([1,2,3].map(() => run(router, ["google"], request, { timeoutMs: 500, engines: [{id:"google",group:"google",gapMs:25}] })));
   assert.equal(peak, 1); assert.ok(times[1]-times[0]>=23 && times[2]-times[1]>=23);
 });
+test("queued requests wake after a 429 and skip both Google aliases", async () => {
+  const router = new TranslationRouter(5, 50, 20);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const calls = [];
+  const first = run(router, ["google"], async () => {
+    started.resolve();
+    await gate.promise;
+    throw new TranslationHTTPError(429, 1000);
+  });
+  await started.promise;
+  const fallback = run(router, ["googleapi", "bing"], async id => {
+    calls.push(id);
+    return "译文";
+  });
+  gate.resolve();
+  await assert.rejects(first, /HTTP 429/);
+  assert.equal(await fallback, "译文");
+  assert.deepEqual(calls, ["bing"]);
+});
 test("different providers can operate concurrently", async () => {
   const router = new TranslationRouter(); let n = 0, peak = 0;
   const request = async () => { peak = Math.max(peak, ++n); await sleep(20); n--; return "译文"; };
@@ -69,6 +89,26 @@ test("timeout switches provider without releasing still-running request", async 
   assert.equal(await run(router,["bing","youdao"], async id => { if(id === "bing") { calls++; return hung; } return "译文"; }, {timeoutMs: 15}), "译文");
   await sleep(25); await assert.rejects(run(router,["bing"],async () => { calls++; return "译文"; },{timeoutMs:15})); assert.equal(calls,1);
   finish("late"); await sleep(25); assert.equal(await run(router,["bing"],async () => "译文"),"译文");
+});
+test("a hung provider uses its shorter deadline and cannot hold later requests", async () => {
+  const router = new TranslationRouter(5, 30, 10);
+  let resolveLate;
+  const hung = new Promise(resolve => { resolveLate = resolve; });
+  const calls = [];
+  const options = { engines: [{ id: "google", group: "google", gapMs: 0, timeoutMs: 15 },
+    { id: "bing", group: "bing", gapMs: 0 }], timeoutMs: 150 };
+  const request = async id => { calls.push(id); return id === "google" ? hung : "译文"; };
+  try {
+    assert.equal(await run(router, [], request, options), "译文");
+    await sleep(20);
+    await assert.rejects(router.translate({
+      ...options, engines: options.engines.slice(0, 1), request, validate: Boolean,
+    }), /冷却中/);
+    assert.equal(await run(router, [], request, options), "译文");
+    assert.deepEqual(calls, ["google", "bing", "bing"]);
+  } finally {
+    resolveLate("late");
+  }
 });
 test("cancellation forbids fallback and late 429 still cools the provider", async () => {
   const router = new TranslationRouter(5, 30, 20), cancellation = token(); let rejectLate; const calls = [];
@@ -88,4 +128,34 @@ test("translation quality rejections never cool down a reachable provider", asyn
       error => error.rejectedTranslationOnly && /未通过校验/.test(error.message));
   }
   assert.equal(await run(router, ["google"], async () => "译文"), "译文");
+});
+
+test("a cooled service is skipped, while a later service can rescue a rejected translation", async () => {
+  const router = new TranslationRouter(5, 50, 20);
+  await assert.rejects(run(router, ["youdao"], async () => { throw new TranslationHTTPError(429, 1000); }));
+  assert.equal(router.isReady("youdao"), false);
+  assert.equal(router.isReady("google"), true);
+  const calls = [];
+  const translate = async id => {
+    calls.push(id);
+    return id === "deeplx" ? "校验通过的译文" : "";
+  };
+  assert.equal(await run(router, ["youdao", "google", "bing", "deeplx"], translate), "校验通过的译文");
+  assert.deepEqual(calls, ["google", "bing", "deeplx"]);
+  await assert.rejects(run(router, ["youdao", "google", "bing"], async () => ""), error =>
+    error.rejectedTranslation && !error.transportFailure &&
+    (error.message.match(/最早冷却结束/gu) || []).length === 1);
+});
+
+test("a provider version notice cools that provider immediately and uses the next one", async () => {
+  const router = new TranslationRouter();
+  const calls = [];
+  const request = async id => {
+    calls.push(id);
+    if (id === "deeplx") throw new TranslationServiceNotice();
+    return "有效译文";
+  };
+  assert.equal(await run(router, ["deeplx", "bing"], request), "有效译文");
+  assert.equal(await run(router, ["deeplx", "bing"], request), "有效译文");
+  assert.deepEqual(calls, ["deeplx", "bing", "bing"]);
 });

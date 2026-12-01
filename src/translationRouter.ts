@@ -17,12 +17,26 @@ export class TranslationHTTPError extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 }
+export class TranslationServiceNotice extends Error {
+  constructor() { super("翻译服务要求更新客户端。"); }
+}
 // Router messages contain only configured provider identifiers and fixed failure labels.
 export class TranslationRouteError extends Error {
   readonly rejectedTranslationOnly: boolean;
-  constructor(message: string, rejectedTranslationOnly: boolean) {
-    super(message);
-    this.rejectedTranslationOnly = rejectedTranslationOnly;
+  readonly failures: readonly string[];
+  readonly retryAt: number;
+  readonly rejectedTranslation: boolean;
+  readonly transportFailure: boolean;
+
+  constructor(failures: readonly string[], retryAt: number, rejectedTranslation: boolean, transportFailure: boolean) {
+    const retry = Number.isFinite(retryAt)
+      ? `；最早冷却结束约 ${Math.max(1, Math.ceil((retryAt - Date.now()) / 1000))} 秒后` : "";
+    super("翻译引擎均未成功：" + failures.join("；") + retry + "。");
+    this.failures = failures;
+    this.retryAt = retryAt;
+    this.rejectedTranslation = rejectedTranslation;
+    this.transportFailure = transportFailure;
+    this.rejectedTranslationOnly = rejectedTranslation && !transportFailure && !Number.isFinite(retryAt);
   }
 }
 class RejectedTranslation extends Error {}
@@ -44,7 +58,7 @@ export function translationHTTPError(error: unknown): TranslationHTTPError | und
   return new TranslationHTTPError(status, parseRetryAfter(retry));
 }
 export const FREE_FALLBACK_IDS = ["google", "googleapi", "bing", "tencenttransmart", "youdao", "huoshanweb", "mymemory", "cnki", "iciba"] as const;
-export const DEFAULT_FALLBACK_ORDER = "bing,google,tencenttransmart,youdao,huoshanweb";
+export const DEFAULT_FALLBACK_ORDER = "bing,google,tencenttransmart,youdao,huoshanweb,mymemory";
 export function normalizeFallbackOrder(value: string): string[] {
   const allowed = new Set<string>(FREE_FALLBACK_IDS);
   return [...new Set(value.split(/[,，\s]+/u).filter(id => allowed.has(id)))];
@@ -52,7 +66,7 @@ export function normalizeFallbackOrder(value: string): string[] {
 export function providerGroup(id: string): string {
   return id === "google" || id === "googleapi" ? "google" : id;
 }
-export interface RouteEngine { id: string; group: string; gapMs: number; }
+export interface RouteEngine { id: string; group: string; gapMs: number; timeoutMs?: number; }
 export interface RouteOptions<T> {
   engines: RouteEngine[];
   timeoutMs: number;
@@ -61,7 +75,15 @@ export interface RouteOptions<T> {
   validate: (value: T) => boolean;
   onSwitch?: (engine: string) => void;
 }
-type Lane = { busy: boolean; queue: object[]; nextAt: number; blockedUntil: number; failures: number };
+type Lane = {
+  busy: boolean;
+  orphaned: boolean;
+  queue: object[];
+  waiters: Set<() => void>;
+  nextAt: number;
+  blockedUntil: number;
+  failures: number;
+};
 class RouteTimeout extends Error {}
 class LaneUnavailable extends Error {
   public until: number;
@@ -93,6 +115,27 @@ async function sleep(ms: number, token?: RouterCancellation): Promise<void> {
     check(token);
   } finally { unsubscribe?.(); if (timer !== undefined) clearTimeout(timer); }
 }
+function wakeLane(lane: Lane): void {
+  for (const wake of lane.waiters) wake();
+  lane.waiters.clear();
+}
+async function waitForLane(lane: Lane, ms: number, token?: RouterCancellation): Promise<void> {
+  let wake: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      wake = resolve;
+      lane.waiters.add(resolve);
+      timer = setTimeout(resolve, ms);
+      unsubscribe = token?.onCancel(() => reject(new TranslationCancelledError()));
+    });
+  } finally {
+    if (wake) lane.waiters.delete(wake);
+    if (timer !== undefined) clearTimeout(timer);
+    unsubscribe?.();
+  }
+}
 export class TranslationRouter {
   private lanes = new Map<string, Lane>();
   private baseBackoff: number;
@@ -103,8 +146,14 @@ export class TranslationRouter {
   }
   private lane(group: string): Lane {
     let lane = this.lanes.get(group);
-    if (!lane) { lane = { busy: false, queue: [], nextAt: 0, blockedUntil: 0, failures: 0 }; this.lanes.set(group, lane); }
+    if (!lane) { lane = { busy: false, orphaned: false, queue: [], waiters: new Set(), nextAt: 0, blockedUntil: 0, failures: 0 }; this.lanes.set(group, lane); }
     return lane;
+  }
+  isReady(group: string): boolean {
+    const lane = this.lanes.get(group);
+    const now = Date.now();
+    return !lane || (!lane.busy && !lane.orphaned && !lane.queue.length &&
+      lane.nextAt <= now && lane.blockedUntil <= now);
   }
   private async acquire(lane: Lane, gap: number, timeout: number, token?: RouterCancellation): Promise<void> {
     const ticket = {};
@@ -115,24 +164,35 @@ export class TranslationRouter {
         check(token);
         const now = Date.now();
         if (lane.blockedUntil > now) throw new LaneUnavailable(lane.blockedUntil);
+        if (lane.orphaned) throw new LaneUnavailable(Infinity);
         if (now >= end) throw new RouteTimeout("翻译队列等待超时。");
         if (!lane.busy && lane.queue[0] === ticket && now >= lane.nextAt) {
           lane.busy = true; lane.nextAt = now + gap; return;
         }
-        await sleep(Math.min(50, end - now, lane.nextAt > now ? lane.nextAt - now : 50), token);
+        // Only the first ticket needs a spacing timer. Other requests wake when
+        // the active request settles or the first ticket leaves the queue.
+        const firstAndIdle = !lane.busy && lane.queue[0] === ticket;
+        const next = firstAndIdle ? Math.min(end, lane.nextAt) : end;
+        await waitForLane(lane, next - now, token);
       }
-    } finally { const i = lane.queue.indexOf(ticket); if (i >= 0) lane.queue.splice(i, 1); }
+    } finally {
+      const index = lane.queue.indexOf(ticket);
+      if (index >= 0) lane.queue.splice(index, 1);
+      if (index === 0 && !lane.busy) wakeLane(lane);
+    }
   }
   async translate<T>(options: RouteOptions<T>): Promise<T> {
-    const { cancellation, timeoutMs } = options;
+    const { cancellation } = options;
     const seen = new Set<string>();
     const failures: string[] = [];
     let earliest = Infinity;
-    let rejectedTranslationOnly = true;
+    let rejectedTranslation = false;
+    let transportFailure = false;
     for (const engine of options.engines) {
       if (seen.has(engine.group)) continue;
       seen.add(engine.group);
       const lane = this.lane(engine.group);
+      const timeoutMs = Math.min(options.timeoutMs, engine.timeoutMs ?? options.timeoutMs);
       for (let attempt = 0; attempt < 2; attempt++) {
         check(cancellation);
         let acquired = false;
@@ -145,21 +205,32 @@ export class TranslationRouter {
           recordDiagnostic(engine.id,"request","start");
           try { options.onSwitch?.(engine.id); } catch (_) { /* Progress is best effort. */ }
           // Keep the lane occupied until the actual request settles, even if its caller cancels or times out.
-          const raw = Promise.resolve().then(() => { check(cancellation); return options.request(engine.id); });
+          const raw = Promise.resolve().then(() => {
+            check(cancellation);
+            // Measure spacing from the actual send, even if dispatch was delayed by the UI.
+            lane.nextAt = Math.max(lane.nextAt, Date.now() + engine.gapMs);
+            return options.request(engine.id);
+          });
           tracked = raw.then(value => { rawSettled = true; return value; }, error => { rawSettled = true; throw error; });
           // Release only after the outcome is classified; on a timeout keep the lane until settlement.
           const value = await bounded(tracked, timeoutMs, cancellation);
           if (!options.validate(value)) throw new RejectedTranslation();
           recordDiagnostic(engine.id,"request","success");
           lane.failures = 0; lane.blockedUntil = 0; lane.busy = false;
+          wakeLane(lane);
           return value;
         } catch (error) {
-          if (acquired && rawSettled) lane.busy = false;
-          else if (acquired && tracked) {
-            void tracked.then(() => { lane.busy = false; }, lateError => {
+          if (acquired && rawSettled) {
+            lane.busy = false;
+            wakeLane(lane);
+          } else if (acquired && tracked) {
+            lane.orphaned = true;
+            wakeLane(lane);
+            const release = () => { lane.orphaned = false; lane.busy = false; wakeLane(lane); };
+            void tracked.then(release, lateError => {
               const http = translationHTTPError(lateError);
               if (http?.status === 429) lane.blockedUntil = Math.max(lane.blockedUntil, Date.now() + Math.max(this.rateCooldown, http.retryAfterMs));
-              lane.busy = false;
+              release();
             });
           }
           if (cancellation?.cancelled || error instanceof TranslationCancelledError) {
@@ -169,13 +240,25 @@ export class TranslationRouter {
             throw new TranslationCancelledError();
           }
           if (error instanceof RejectedTranslation) {
+            rejectedTranslation = true;
             lane.failures = 0;
             recordDiagnostic(engine.id, "request", "failure");
             failures.push(`${engine.id}:译文未通过校验`);
             break;
           }
-          rejectedTranslationOnly = false;
+          if (error instanceof TranslationServiceNotice) {
+            lane.blockedUntil = Math.max(lane.blockedUntil, Date.now() + 5 * 60 * 1000);
+            earliest = Math.min(earliest, lane.blockedUntil);
+            recordDiagnostic(engine.id, "request", "cooldown");
+            failures.push(`${engine.id}:服务要求更新客户端`);
+            break;
+          }
           if (error instanceof LaneUnavailable) { recordDiagnostic(engine.id,"request","cooldown"); earliest = Math.min(earliest, error.until); failures.push(`${engine.id}:冷却中`); break; }
+          if (!acquired && error instanceof RouteTimeout) {
+            failures.push(`${engine.id}:等候超时`);
+            break;
+          }
+          transportFailure = true;
           const http = translationHTTPError(error);
           const status = http?.status;
           recordDiagnostic(engine.id,"request","failure",status);
@@ -200,7 +283,6 @@ export class TranslationRouter {
         }
       }
     }
-    const retry = Number.isFinite(earliest) ? `；最早冷却结束约 ${Math.max(1, Math.ceil((earliest - Date.now()) / 1000))} 秒后` : "";
-    throw new TranslationRouteError("翻译引擎均未成功：" + failures.join("；") + retry + "。", failures.length > 0 && rejectedTranslationOnly);
+    throw new TranslationRouteError(failures, earliest, rejectedTranslation, transportFailure);
   }
 }

@@ -1,4 +1,4 @@
-import { isManagedService, getServiceRevision, getServiceDefinition } from "./serviceCatalog";
+import { isManagedService, getServiceRevision, getServiceDefinition, SERVICE_CATALOG } from "./serviceCatalog";
 import { DEFAULT_FALLBACK_ORDER, normalizeFallbackOrder, providerGroup } from "./translationRouter";
 
 const BASE = "extensions.zotero.bilingualreader";
@@ -9,8 +9,9 @@ export type PDFSideRenderer = "auto" | "direct" | "browser";
 
 export const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
 export const DEFAULT_OLLAMA_MODEL = "gpt-oss:20b";
-export const DEFAULT_REQUEST_GAP_MS = 250;
-export const DEFAULT_MAX_CONCURRENT = 2;
+export const DEFAULT_REQUEST_GAP_MS = 100;
+export const DEFAULT_MAX_CONCURRENT = 4;
+const MAX_CONCURRENT = 6;
 export const DEFAULT_MAX_CHARS_PER_REQUEST = 2800;
 export const DEFAULT_MAX_BATCH_PARAGRAPHS = 6;
 export const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
@@ -91,11 +92,11 @@ export function setRequestGapMs(value: number): void {
 }
 
 export function getMaxConcurrent(): number {
-  return getNumberPref(MAX_CONCURRENT_PREF, DEFAULT_MAX_CONCURRENT, 1, 3);
+  return getNumberPref(MAX_CONCURRENT_PREF, DEFAULT_MAX_CONCURRENT, 1, MAX_CONCURRENT);
 }
 
 export function setMaxConcurrent(value: number): void {
-  setNumberPref(MAX_CONCURRENT_PREF, value, 1, 3);
+  setNumberPref(MAX_CONCURRENT_PREF, value, 1, MAX_CONCURRENT);
 }
 
 export function getMaxCharsPerRequest(): number {
@@ -163,10 +164,6 @@ export function setCacheMaxEntries(count: number): void {
 
 export function getPDFExportLayout(): PDFExportLayout {
   return getStringPref(EXPORT_LAYOUT_PREF, "stacked") === "side-by-side" ? "side-by-side" : "stacked";
-}
-
-export function setPDFExportLayout(layout: string): void {
-  setStringPref(EXPORT_LAYOUT_PREF, layout === "side-by-side" ? layout : "stacked");
 }
 
 export function getResolvedPDFTranslateService(): string {
@@ -237,58 +234,65 @@ export function migrateLegacyPreferences(): void {
 }
 
 
-const FALLBACK_ENABLED_PREF = BASE + ".fallback.enabled";
-const FALLBACK_ORDER_PREF = BASE + ".fallback.order";
-
-export function getFreeFallbackEnabled(): boolean {
-  return (Zotero.Prefs as any).get(FALLBACK_ENABLED_PREF, true) === true;
-}
-export function setFreeFallbackEnabled(value: boolean): void {
-  (Zotero.Prefs as any).set(FALLBACK_ENABLED_PREF, value, true);
-}
-export function getFreeFallbackOrder(): string {
-  const raw = (Zotero.Prefs as any).get(FALLBACK_ORDER_PREF, true);
-  return normalizeFallbackOrder(typeof raw === "string" ? raw : DEFAULT_FALLBACK_ORDER).join(",");
-}
-export function setFreeFallbackOrder(value: string): void {
-  setStringPref(FALLBACK_ORDER_PREF, normalizeFallbackOrder(value).join(","));
-}
 export function getRouteEngines(primary: string): string[] {
-  if (!getFreeFallbackEnabled() || (primary !== "pdftranslate" && getServiceDefinition(primary)?.group !== "free")) return [primary];
-  return [...new Set([primary, ...normalizeFallbackOrder(getFreeFallbackOrder())])];
+  const resolved = primary === "pdftranslate" ? getResolvedPDFTranslateService() : primary;
+  const service = getServiceDefinition(resolved);
+  if (primary !== "pdftranslate" ? service?.group !== "free" : service && service.group !== "free") {
+    return [primary];
+  }
+  return [...new Set([primary, ...normalizeFallbackOrder(DEFAULT_FALLBACK_ORDER)])];
 }
 export function getRouteProviderGroup(engine: string): string {
   if (engine !== "pdftranslate") return providerGroup(engine);
   const actual = getResolvedPDFTranslateService();
   return actual && getServiceDefinition(actual) ? providerGroup(actual) : "pdftranslate";
 }
+const FREE_ROTATION_PREF = BASE + ".freeRotation";
+
+export function getFreeRotation(): boolean {
+  return (Zotero.Prefs as any).get(FREE_ROTATION_PREF, true) !== false;
+}
+
+export function setFreeRotation(enabled: boolean): void {
+  (Zotero.Prefs as any).set(FREE_ROTATION_PREF, enabled, true);
+}
+
+export function getRotationEngines(primary: string): string[] {
+  if (!getFreeRotation()) return [];
+  const selected = primary === "pdftranslate" ? getResolvedPDFTranslateService() : primary;
+  if (getServiceDefinition(selected)?.group !== "free") return [];
+  return [...new Set([primary, ...SERVICE_CATALOG.filter(service => service.group === "free").map(service => service.id)])];
+}
+
+export function createTranslationRotation(primary: string): (() => string) | undefined {
+  const groups = new Map<string, { ids: string[]; index: number }>();
+  const actual = primary === "pdftranslate" ? getResolvedPDFTranslateService() : undefined;
+  for (const engine of getRotationEngines(primary)) {
+    // Translate for Zotero already stands in for its configured endpoint.
+    if (engine === actual) continue;
+    const group = getRouteProviderGroup(engine);
+    const existing = groups.get(group);
+    if (existing) existing.ids.push(engine);
+    else groups.set(group, { ids: [engine], index: 0 });
+  }
+  const lanes = Array.from(groups.values());
+  if (!lanes.length) return undefined;
+  let index = 0;
+  return () => {
+    const lane = lanes[index++ % lanes.length];
+    return lane.ids[lane.index++ % lane.ids.length];
+  };
+}
+
 export function getMixedRouteCacheTag(primary: string): string {
   return "mixed-route:" + JSON.stringify(getRouteEngines(primary).map(engine => getCacheEngineTag(undefined, engine)));
 }
 export function getRoutedCacheTags(primary: string): string[] {
-  const engines = getRouteEngines(primary);
-  const tags = engines.map(engine => getCacheEngineTag(undefined, engine));
-  return engines.length > 1 ? [...tags, getMixedRouteCacheTag(primary)] : tags;
+  const engines = new Set([...getRouteEngines(primary), ...getRotationEngines(primary)]);
+  const tags = Array.from(engines, engine => getCacheEngineTag(undefined, engine));
+  return tags.length > 1 ? [...tags, getMixedRouteCacheTag(primary)] : tags;
 }
 
-export function getPDFSideRenderer(): PDFSideRenderer {
-  const value = getStringPref(BASE + ".export.sideRenderer", "auto");
-  return value === "browser" || value === "direct" ? value : "auto";
-}
-export function setPDFSideRenderer(value: string): void {
-  setStringPref(BASE + ".export.sideRenderer", value === "browser" || value === "direct" ? value : "auto");
-}
-
-export type PDFExportProvider = "local" | "belindoc" | "paddleocr" | "localpdf";
-function normalizePDFExportProvider(value: string): PDFExportProvider {
-  return value === "belindoc" || value === "paddleocr" || value === "localpdf" ? value : "local";
-}
-export function getPDFExportProvider(): PDFExportProvider {
-  return normalizePDFExportProvider(getStringPref(BASE + ".export.provider", "local"));
-}
-export function setPDFExportProvider(value: string): void {
-  setStringPref(BASE + ".export.provider", normalizePDFExportProvider(value));
-}
 export function getLocalPDFURL():string {return getStringPref(BASE+".localpdf.url","http://127.0.0.1:8787");}
 export function setLocalPDFURL(v:string):void {setStringPref(BASE+".localpdf.url",v);}
 export function getLocalPDFToken():string {return getStringPref(BASE+".localpdf.token","");}
@@ -297,9 +301,3 @@ export function getLocalPDFEngine(): "babeldoc"|"pdf2zh-next" {return getStringP
 export function setLocalPDFEngine(v:string):void {setStringPref(BASE+".localpdf.engine",v==="babeldoc"?"babeldoc":"pdf2zh-next");}
 export function getBelinKey():string { return getStringPref(BASE+".belindoc.key",""); }
 export function setBelinKey(value:string):void { setStringPref(BASE+".belindoc.key",value.trim()); }
-export function getBelinModel():string { return getStringPref(BASE+".belindoc.model",""); }
-export function setBelinModel(value:string):void { setStringPref(BASE+".belindoc.model",value.trim()); }
-export function getBelinOCR(): "auto"|"off"|"on" { const v=getStringPref(BASE+".belindoc.ocr","auto"); return v==="on"||v==="off"?v:"auto"; }
-export function setBelinOCR(v:string):void { setStringPref(BASE+".belindoc.ocr",v==="on"||v==="off"?v:"auto"); }
-export function getBelinLayout(): "stacked"|"side-by-side"|"translation" { const v=getStringPref(BASE+".belindoc.layout","side-by-side");return v==="stacked"||v==="translation"?v:"side-by-side"; }
-export function setBelinLayout(v:string):void { setStringPref(BASE+".belindoc.layout",v==="stacked"||v==="translation"?v:"side-by-side"); }

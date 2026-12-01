@@ -1,10 +1,10 @@
 import { assert } from "chai";
 import { getNormalPDFProxy, parseNormalPDFWithPDFJS } from "../src/pdfNativeRuntime";
-import { exportBilingualPDF, renderReaderExportButton } from "../src/readerUI";
+import { exportBilingualPDF, renderReaderExportButton, type PDFExportChoice } from "../src/readerUI";
 import { normalizeMinerU } from "../src/pdfCloudModel";
-import { saveSideBySidePDF, supplementReadingPDFPages } from "../src/pdfNativeExport";
+import { exportNativePDFBilingual, saveSideBySidePDF, supplementReadingPDFPages } from "../src/pdfNativeExport";
 import { toggleBilingualReading } from "../src/bilingualReader";
-import { getPDFExportLayout, setPDFExportLayout, getPDFSideRenderer, setPDFSideRenderer } from "../src/settings";
+import { getMinerUReadingResult } from "../src/pdfNativeReadingPanel";
 import { readPDFFile, writePDFFile } from "../src/pdfVectorExport";
 import { PDFDocument, PDFName, PDFRawStream } from "pdf-lib";
 import { cleanupReadingLayout, observeReadingLayout } from "../src/readingLayout";
@@ -158,11 +158,13 @@ describe("native Zotero reading-mode highlight layout", function () {
     assert.include(parsed.pages[0].blocks.map((block) => block.text).join(" "), "Synthetic reader layout test.");
   });
 
-  function printFromToolbar(alerts: string[], itemID = attachment.id): HTMLButtonElement {
+  function printFromToolbar(
+    alerts: string[], testReader?: any, select: () => PDFExportChoice | undefined = () => "stacked",
+  ): HTMLButtonElement {
     const toolbarDoc = doc.implementation.createHTMLDocument("printer");
     renderReaderExportButton({
-      reader: {
-        type: "pdf", itemID, _internalReader: reader._internalReader,
+      reader: testReader || {
+        type: "pdf", itemID: attachment.id, _internalReader: reader._internalReader,
         _iframeWindow: { confirm: (message: string) => {
           alerts.push(message);
           return true;
@@ -170,10 +172,9 @@ describe("native Zotero reading-mode highlight layout", function () {
       },
       doc: toolbarDoc,
       append: (...elements: HTMLElement[]) => toolbarDoc.body.append(...elements),
-    });
+    }, select);
     const button = toolbarDoc.querySelector("button")!;
     button.click();
-    assert.equal(button.getAttribute("aria-busy"), "true");
     assert.isFalse(button.disabled, "Export must remain cancellable before import");
     return button;
   }
@@ -185,11 +186,146 @@ describe("native Zotero reading-mode highlight layout", function () {
     assert.isFalse(button.disabled, "Printer button did not recover: " + button.title);
   }
 
+  nativeTest("the native PDF picker shows all four choices and cancel leaves the document unchanged", async () => {
+    const before = parent.getAttachments();
+    const toolbarDoc = doc.implementation.createHTMLDocument("printer");
+    renderReaderExportButton({
+      reader,
+      doc: toolbarDoc,
+      append: (...elements: HTMLElement[]) => toolbarDoc.body.append(...elements),
+    });
+    const button = toolbarDoc.querySelector("button")!;
+    let labels: string[] = [];
+    let initialSelection = -1;
+    const observer = (subject: unknown) => {
+      const dialog = subject as Window;
+      try {
+        const list = dialog.document.getElementById("list");
+        labels = [...(list?.querySelectorAll("richlistitem") || [])].map(item => item.querySelector("label")?.getAttribute("value") || "");
+        initialSelection = (list as any)?.selectedIndex;
+      } finally {
+        dialog.close();
+      }
+    };
+    Services.obs.addObserver(observer, "select-dialog-loaded");
+    try { button.click(); }
+    finally { Services.obs.removeObserver(observer, "select-dialog-loaded"); }
+    assert.deepEqual(labels, [
+      "上下对照 · Zotero 阅读模式", "左右对照 · BelinDoc", "左右对照 · PaddleOCR", "左右对照 · PDF2zh（本机）",
+    ]);
+    assert.equal(initialSelection, 0);
+    assert.notEqual(button.getAttribute("aria-busy"), "true");
+    assert.equal(button.textContent, "🖨️");
+    assert.deepEqual(parent.getAttachments(), before);
+  });
+
+  nativeTest("uses the installed PDF2zh configuration and attaches the paired PDF from the toolbar", async () => {
+    const win = Zotero.getMainWindow();
+    const previousGet = Zotero.Prefs.get;
+    const previousFetch = win.fetch;
+    const env = Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
+    const liveURL = env.get("BR_TEST_PDF2ZH_URL");
+    const base = liveURL || "http://127.0.0.1:18890";
+    const service = env.get("BR_TEST_PDF2ZH_SERVICE") || "google";
+    const before = parent.getAttachments();
+    const calls: string[] = [];
+    const alerts: string[] = [];
+    let fileName = "";
+    let statusReads = 0;
+    let rateLimited = false;
+    let printer: HTMLButtonElement;
+    try {
+      Zotero.Prefs.get = ((key: string, global?: boolean) => {
+        const preferences: Record<string, string> = {
+          "extensions.zotero.pdf2zh.new_serverip": base,
+          "extensions.zotero.pdf2zh.next_service": service,
+          "extensions.zotero.pdf2zh.disableGlossary": "true",
+          "extensions.zotero.pdf2zh.qps": "2",
+        };
+        return preferences[key] ?? previousGet.call(Zotero.Prefs, key, global);
+      }) as typeof previousGet;
+      win.fetch = (async (url: string, options: RequestInit) => {
+        assert.isTrue(url.startsWith(base + "/"));
+        assert.equal(options.redirect, "error");
+        const path = url.slice(base.length);
+        calls.push(path);
+        const json = (data: unknown) => new win.Response(JSON.stringify(data));
+        if (path === "/translate") {
+          const payload = JSON.parse(String(options.body));
+          assert.equal(options.method, "POST");
+          assert.equal(payload.next_service, service);
+          assert.equal(payload.noDual, "true");
+          assert.isTrue(payload.asyncJob);
+          assert.match(payload.fileContent, /^data:application\/pdf;base64,JVBER/u);
+          fileName = payload.fileName.replace(/\.pdf$/u, ".zh-CN.mono.pdf");
+        }
+        if (liveURL) return previousFetch.call(win, url, options);
+        if (path === "/health") return json({ status: "ok", version: "4.1.8", message: "PDF2zh Server is running" });
+        if (path === "/translate") return json({ status: "accepted", taskId: "pdf2zh-test" });
+        if (path === "/api/tasks") {
+          if (rateLimited) {
+            return json({ tasks: [{ taskId: "pdf2zh-test", status: "失败", finished: true,
+              error: "429 Client Error: Too Many Requests for url: https://translate.example/private" }] });
+          }
+          statusReads++;
+          if (statusReads === 1) {
+            return json({ tasks: [{ taskId: "pdf2zh-test", status: "running", progress: 37 }] });
+          }
+          const arc = printer.querySelector<HTMLElement>(".bilingual-reader-export-ring > span");
+          assert.include(arc?.style.background || "", "37%");
+          assert.include(printer.title, "37/100");
+          assert.include(printer.getAttribute("aria-label") || "", "点击停止");
+          return json({ tasks: [{ taskId: "pdf2zh-test", status: "success", finished: true,
+            result: { status: "success", fileList: [fileName] } }] });
+        }
+        assert.equal(path, "/translatedFile/" + fileName);
+        return new win.Response(await readPDFFile(temporaryFile) as Uint8Array<ArrayBuffer>);
+      }) as typeof previousFetch;
+      printer = printFromToolbar(alerts, undefined, () => "pdf2zh");
+      await waitForPrinter(printer, liveURL ? 125000 : 20000);
+      assert.isEmpty(alerts);
+      assert.lengthOf(calls.filter(path => path === "/translate"), 1);
+      assert.isTrue(calls.some(path => path.startsWith("/translatedFile/")));
+      const [id] = parent.getAttachments().filter(child => !before.includes(child));
+      assert.isOk(id, "PDF2zh did not attach its output");
+      const output = Zotero.Items.get(id);
+      assert.equal(output.parentID, parent.id);
+      assert.include(String(output.getField("title")), "PDF2zh 左右对照");
+      const file = Zotero.File.pathToFile((await output.getFilePathAsync()) as string);
+      const pdf = await PDFDocument.load(await readPDFFile(file));
+      assert.equal(pdf.getPageCount(), 1);
+      assert.isAbove(pdf.getPage(0).getWidth(), 1100);
+      const dir = env.get("BR_PDF_REGRESSION_DIR");
+      if (dir) file.copyTo(Zotero.File.pathToFile(dir), "pdf2zh-paired.pdf");
+      await output.eraseTx();
+      if (!liveURL) {
+        rateLimited = true;
+        printer = printFromToolbar(alerts, undefined, () => "pdf2zh");
+        await waitForPrinter(printer);
+        assert.lengthOf(alerts, 1);
+        assert.include(alerts[0], "HTTP 429");
+        assert.notInclude(alerts[0], "translate.example");
+        assert.deepEqual(parent.getAttachments(), before);
+      }
+    } finally {
+      Zotero.Prefs.get = previousGet;
+      win.fetch = previousFetch;
+    }
+  });
+
   nativeTest("cancels a toolbar export before attachment import and restores the control", async () => {
     const before = parent.getAttachments();
     const alerts: string[] = [];
     const button = printFromToolbar(alerts);
+    assert.equal(button.getAttribute("aria-busy"), "true");
+    const ring = button.querySelector<HTMLElement>(".bilingual-reader-export-ring");
+    assert.exists(ring, "Export progress belongs inside the existing button");
+    assert.equal(ring?.style.width, "21px");
+    assert.lengthOf(button.parentElement!.children, 1, "Export must not add a toolbar slot");
+    assert.include(button.title, "点击停止");
+    assert.equal(button.getAttribute("aria-label"), button.title);
     button.click();
+    assert.isTrue(button.disabled);
     await waitForPrinter(button);
     assert.deepEqual(parent.getAttachments(), before, "Cancel must not create an attachment");
     assert.equal(button.textContent, "🖨️");
@@ -212,11 +348,11 @@ describe("native Zotero reading-mode highlight layout", function () {
     try {
       Zotero.Prefs.set(oldPref, true, true);
       await waitForPrinter(printFromToolbar(alerts));
-      assert.include(alerts.join("\n"), "已生成中英对照 PDF");
-      assert.notInclude(alerts.join("\n"), "无法嵌入");
+      assert.isEmpty(alerts);
       assert.equal(figure.dataset.sourceCropState, "loaded");
       const [newID] = parent.getAttachments().filter((id) => !initial.includes(id));
       assert.exists(newID);
+      assert.equal(Zotero.Items.get(newID).parentID, parent.id);
       const file = Zotero.File.pathToFile((await Zotero.Items.get(newID).getFilePathAsync()) as string);
       const pdf = await PDFDocument.load(await readPDFFile(file));
       assert.isTrue(pdf.getPages().every(page => page.getWidth() < 600));
@@ -236,53 +372,25 @@ describe("native Zotero reading-mode highlight layout", function () {
     }
   });
 
-  nativeTest("prints the original PDF on the left and reuses the current reading translation on the right", async () => {
-    const source = doc.querySelector('[data-ref-path="0"]')!;
-    const translated = doc.createElement("div");
-    translated.className = "bilingual-reader-translation";
-    translated.dataset.state = "done";
-    translated.dataset.sourceRefPath = "0";
-    translated.dataset.sourcePage = "1";
-    translated.textContent = "LEFTANCHOR 左栏原位译文。";
-    source.after(translated);
-    const right = translated.cloneNode() as HTMLDivElement;
-    right.dataset.sourceRefPath = "88";
-    right.textContent = "RIGHTANCHOR 右栏原位译文。";
-    doc.querySelector('[data-ref-path="88"]')!.after(right);
-    const originalRequest = Zotero.HTTP.request;
-    const previousLayout = getPDFExportLayout();
-    const previousRenderer = getPDFSideRenderer();
+  nativeTest("prints both positioned translations on the right and keeps the original on the left", async () => {
     const before = parent.getAttachments();
-    const alerts: string[] = [];
-    let requests = 0;
-    try {
-      Zotero.HTTP.request = (() => {
-        requests++;
-        throw new Error("Printing completed translations must not call a translation service.");
-      }) as typeof originalRequest;
-      setPDFExportLayout("side-by-side");
-      setPDFSideRenderer("direct");
-      await waitForPrinter(printFromToolbar(alerts));
-      assert.include(alerts.join("\n"), "左右对照导出成功", alerts.join(" | "));
-      assert.equal(requests, 0);
-      const [id] = parent.getAttachments().filter((itemID) => !before.includes(itemID));
-      assert.exists(id);
-      const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
-      const pdf = await PDFDocument.load(await readPDFFile(file));
-      assert.equal(pdf.getPageCount(), 1);
-      assert.isAbove(pdf.getPage(0).getWidth(), 1200);
-      const env = Components.classes["@mozilla.org/process/environment;1"]
-        .getService(Components.interfaces.nsIEnvironment);
-      const dir = env.get("BR_PDF_REGRESSION_DIR");
-      if (dir) file.copyTo(Zotero.File.pathToFile(dir), "side-by-side-export.pdf");
-    } finally {
-      Zotero.HTTP.request = originalRequest;
-      setPDFExportLayout(previousLayout);
-      setPDFSideRenderer(previousRenderer);
-      translated.remove();
-      right.remove();
-      view._handleViewUpdate(true);
-    }
+    await saveSideBySidePDF(reader, attachment, [{
+      pageIndex: 0,
+      paragraphs: [
+        { text: "LEFTANCHOR 左栏原位译文。", rects: [{ left: 49, bottom: 696, right: 202, top: 713 }] },
+        { text: "RIGHTANCHOR 右栏原位译文。", rects: [{ left: 314, bottom: 696, right: 483, top: 713 }] },
+      ],
+    }], null);
+    const [id] = parent.getAttachments().filter(itemID => !before.includes(itemID));
+    assert.exists(id);
+    const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
+    const pdf = await PDFDocument.load(await readPDFFile(file));
+    assert.equal(pdf.getPageCount(), 1);
+    assert.isAbove(pdf.getPage(0).getWidth(), 1200);
+    const env = Components.classes["@mozilla.org/process/environment;1"]
+      .getService(Components.interfaces.nsIEnvironment);
+    const dir = env.get("BR_PDF_REGRESSION_DIR");
+    if (dir) file.copyTo(Zotero.File.pathToFile(dir), "side-by-side-export.pdf");
   });
 
   function alignmentError(): number {
@@ -446,13 +554,9 @@ describe("native Zotero reading-mode highlight layout", function () {
 
       const before = parent.getAttachments();
       const numberRequests = requests.length;
-      const previousLayout = getPDFExportLayout();
-      try {
-        setPDFExportLayout("side-by-side");
-        await exportBilingualPDF(failedReader);
-      } finally {
-        setPDFExportLayout(previousLayout);
-      }
+      const fallback = getMinerUReadingResult(failedReader);
+      assert.exists(fallback);
+      await exportNativePDFBilingual(failedReader, null, fallback, "side-by-side");
       const physical = await parseNormalPDFWithPDFJS(normalPDF!);
       assert.include(alerts.join("\n"), "左右对照导出成功",
         alerts.join(" | ") + " source: " + JSON.stringify(physical.pages[0].blocks.map(b => b.text)));
@@ -468,12 +572,7 @@ describe("native Zotero reading-mode highlight layout", function () {
       if (dir) file.copyTo(Zotero.File.pathToFile(dir), "mineru-fallback.pdf");
 
       const beforeStacked = parent.getAttachments();
-      try {
-        setPDFExportLayout("stacked");
-        await exportBilingualPDF(failedReader);
-      } finally {
-        setPDFExportLayout(previousLayout);
-      }
+      await exportNativePDFBilingual(failedReader, null, fallback, "stacked");
       assert.include(alerts.join("\n"), "上下对照导出成功");
       assert.lengthOf(requests, numberRequests, "Stacked export also reuses the MinerU result");
       const [stackedID] = parent.getAttachments().filter(id => !beforeStacked.includes(id));
@@ -552,65 +651,55 @@ describe("native Zotero reading-mode highlight layout", function () {
   });
 
   nativeTest("direct CJK continuation preserves every numbered line without repeating the source", async () => {
-    const previous = getPDFSideRenderer();
     const before = parent.getAttachments();
-    try {
-      setPDFSideRenderer("direct");
-      const lines = Array.from({ length: 112 }, (_, i) => "BRDIRECT" + String(i).padStart(4, "0") + " 中文续页完整性");
-      const note = await saveSideBySidePDF(reader, attachment, [{
-        pageIndex: 0, paragraphs: [{ text: lines.join("\n"), rects: [] }],
-      }], null);
-      assert.include(note, "译文续页");
-      assert.notInclude(note, "兼容打印");
-      const [id] = parent.getAttachments().filter(id => !before.includes(id));
-      assert.exists(id);
-      const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
-      const pdf = await PDFDocument.load(await readPDFFile(file));
-      assert.isAtLeast(pdf.getPageCount(), 3);
-      const env = Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
-      const dir = env.get("BR_PDF_REGRESSION_DIR");
-      if (dir) file.copyTo(Zotero.File.pathToFile(dir), "direct-continuation.pdf");
-    } finally { setPDFSideRenderer(previous); }
+    const lines = Array.from({ length: 112 }, (_, i) => "BRDIRECT" + String(i).padStart(4, "0") + " 中文续页完整性");
+    const note = await saveSideBySidePDF(reader, attachment, [{
+      pageIndex: 0, paragraphs: [{ text: lines.join("\n"), rects: [] }],
+    }], null, undefined, { renderer: "direct" });
+    assert.include(note, "译文续页");
+    assert.notInclude(note, "兼容打印");
+    const [id] = parent.getAttachments().filter(id => !before.includes(id));
+    assert.exists(id);
+    const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
+    const pdf = await PDFDocument.load(await readPDFFile(file));
+    assert.isAtLeast(pdf.getPageCount(), 3);
+    const env = Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
+    const dir = env.get("BR_PDF_REGRESSION_DIR");
+    if (dir) file.copyTo(Zotero.File.pathToFile(dir), "direct-continuation.pdf");
   });
 
   nativeTest("strict direct mode rejects missing glyphs; automatic mode falls back to actual browser printing", async () => {
-    const previous = getPDFSideRenderer();
     const before = parent.getAttachments();
     // Noto Sans CJK SC does not cover the DNA emoji; the ASCII and Chinese
     // anchors must survive the fallback independently of system emoji fonts.
     const pages = [{ pageIndex: 0, paragraphs: [{ text: "BRFALLBACK 兼容打印验证 🧬", rects: [] }] }];
-    try {
-      setPDFSideRenderer("direct");
-      let rejected = false;
-      try { await saveSideBySidePDF(reader, attachment, pages, null); }
-      catch (error) {
-        assert.include(String(error), "does not cover every character");
-        rejected = true;
-      }
-      assert.isTrue(rejected, "Strict direct mode must not silently print");
-      assert.deepEqual(parent.getAttachments(), before);
-      setPDFSideRenderer("auto");
-      const note = await saveSideBySidePDF(reader, attachment, pages, null);
-      assert.include(note, "1 页直接生成不可用，已使用兼容打印");
-      const [id] = parent.getAttachments().filter(id => !before.includes(id));
-      assert.exists(id);
-      const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
-      assert.equal((await PDFDocument.load(await readPDFFile(file))).getPageCount(), 1);
-      const env = Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
-      const dir = env.get("BR_PDF_REGRESSION_DIR");
-      if (dir) file.copyTo(Zotero.File.pathToFile(dir), "direct-fallback.pdf");
-      setPDFSideRenderer("browser");
-      const existing = parent.getAttachments();
-      const legacyNote = await saveSideBySidePDF(reader, attachment, [{
-        pageIndex: 0, paragraphs: [{ text: "BRLEGACY 旧版打印验证", rects: [] }],
-      }], null);
-      assert.notInclude(legacyNote, "直接生成不可用");
-      const [legacyID] = parent.getAttachments().filter(id => !existing.includes(id));
-      assert.exists(legacyID);
-      const legacy = Zotero.File.pathToFile((await Zotero.Items.get(legacyID).getFilePathAsync()) as string);
-      assert.equal((await PDFDocument.load(await readPDFFile(legacy))).getPageCount(), 1);
-      if (dir) legacy.copyTo(Zotero.File.pathToFile(dir), "direct-legacy.pdf");
-    } finally { setPDFSideRenderer(previous); }
+    let rejected = false;
+    try { await saveSideBySidePDF(reader, attachment, pages, null, undefined, { renderer: "direct" }); }
+    catch (error) {
+      assert.include(String(error), "does not cover every character");
+      rejected = true;
+    }
+    assert.isTrue(rejected, "Strict direct mode must not silently print");
+    assert.deepEqual(parent.getAttachments(), before);
+    const note = await saveSideBySidePDF(reader, attachment, pages, null);
+    assert.include(note, "1 页直接生成不可用，已使用兼容打印");
+    const [id] = parent.getAttachments().filter(id => !before.includes(id));
+    assert.exists(id);
+    const file = Zotero.File.pathToFile((await Zotero.Items.get(id).getFilePathAsync()) as string);
+    assert.equal((await PDFDocument.load(await readPDFFile(file))).getPageCount(), 1);
+    const env = Components.classes["@mozilla.org/process/environment;1"].getService(Components.interfaces.nsIEnvironment);
+    const dir = env.get("BR_PDF_REGRESSION_DIR");
+    if (dir) file.copyTo(Zotero.File.pathToFile(dir), "direct-fallback.pdf");
+    const existing = parent.getAttachments();
+    const legacyNote = await saveSideBySidePDF(reader, attachment, [{
+      pageIndex: 0, paragraphs: [{ text: "BRLEGACY 旧版打印验证", rects: [] }],
+    }], null, undefined, { renderer: "browser" });
+    assert.notInclude(legacyNote, "直接生成不可用");
+    const [legacyID] = parent.getAttachments().filter(id => !existing.includes(id));
+    assert.exists(legacyID);
+    const legacy = Zotero.File.pathToFile((await Zotero.Items.get(legacyID).getFilePathAsync()) as string);
+    assert.equal((await PDFDocument.load(await readPDFFile(legacy))).getPageCount(), 1);
+    if (dir) legacy.copyTo(Zotero.File.pathToFile(dir), "direct-legacy.pdf");
   });
 
   nativeTest("exports an image-only PDF through MinerU geometry and the PaddleOCR provider", async () => {
@@ -665,22 +754,21 @@ describe("native Zotero reading-mode highlight layout", function () {
       const previousGet = Zotero.Prefs.get;
       const previousRequest = Zotero.HTTP.request;
       const previousFetch = win.fetch;
-      const previousLayout = getPDFExportLayout();
       const preferences: Record<string,string> = {
         "native.backend":"pdfjs", "native.cloud.paddleocr.key":"synthetic-paddle-token",
-        "engine":"bing", "export.provider":"paddleocr",
+        "native.cloud.paddleocr.model":"PP-StructureV3",
+        "engine":"bing",
       };
       const calls: string[] = [];
       const alerts: string[] = [];
-      let permitUpload = false;
       const prompts: string[] = [];
       const cloudReader = {
-        itemID: scan.id, _internalReader: active._internalReader,
+        type: "pdf", itemID: scan.id, _internalReader: active._internalReader,
         _iframeWindow: {
           document: active._iframeWindow.document,
           confirm(message:string) {
             prompts.push(message);
-            return !message.includes("上传") || permitUpload;
+            return false;
           },
           alert(message:string) { alerts.push(message); },
         },
@@ -696,6 +784,11 @@ describe("native Zotero reading-mode highlight layout", function () {
             return {status:200,response:[{translations:[{text:"扫描文档中文译文。"}]}]};
           }
           assert.equal(options.headers.Authorization,"Bearer synthetic-paddle-token");
+          if (method === "POST") {
+            const form = new TextDecoder().decode(new Uint8Array(options.body));
+            assert.include(form, "PaddleOCR-VL-1.6");
+            assert.notInclude(form, "PP-StructureV3");
+          }
           const data = destination === url && method === "POST" ? {jobId:"scan"}
             : destination === url + "/scan" && method === "GET"
               ? {state:"done",resultUrl:{jsonUrl:resultURL}} : assert.fail("Unexpected PaddleOCR request");
@@ -713,22 +806,21 @@ describe("native Zotero reading-mode highlight layout", function () {
             ]},
           }]}}));
         }) as typeof previousFetch;
-        setPDFExportLayout("side-by-side");
-        await exportBilingualPDF(cloudReader);
-        assert.isEmpty(calls,"Upload declined");
-        permitUpload = true;
         const before = imageOnly.getAttachments();
-        await exportBilingualPDF(cloudReader);
-        assert.include(prompts.join(" "), "PaddleOCR");
+        await waitForPrinter(printFromToolbar(alerts, cloudReader, () => "paddleocr"));
+        assert.isEmpty(prompts);
         assert.equal(calls.filter(call=>call==="POST "+url).length,1);
-        assert.include(alerts.join(" "), "左右对照导出成功");
+        assert.isEmpty(alerts);
         const [newID] = imageOnly.getAttachments().filter(itemID=>!before.includes(itemID));
         assert.isOk(newID);
-        const result = Zotero.File.pathToFile((await Zotero.Items.get(newID).getFilePathAsync()) as string);
+        const paired = Zotero.Items.get(newID);
+        assert.equal(paired.parentID, imageOnly.id);
+        assert.include(String(paired.getField("title")), "PaddleOCR 左右对照");
+        const result = Zotero.File.pathToFile((await paired.getFilePathAsync()) as string);
         assert.equal((await PDFDocument.load(await readPDFFile(result))).getPageCount(),1);
         if (dir) result.copyTo(Zotero.File.pathToFile(dir), "paddleocr-scanned.pdf");
+
       } finally {
-        setPDFExportLayout(previousLayout);
         Zotero.Prefs.get = previousGet;
         Zotero.HTTP.request = previousRequest;
         win.fetch = previousFetch;
@@ -737,6 +829,99 @@ describe("native Zotero reading-mode highlight layout", function () {
     } finally {
       if (file.exists()) file.remove(false);
       await imageOnly.eraseTx();
+    }
+  });
+
+  nativeTest("shows Marfan paper translations after Zotero replaces pending and completed paragraph nodes", async () => {
+    const enginePref = "extensions.zotero.bilingualreader.engine";
+    const servicePref = "extensions.zotero.ZoteroPDFTranslate.translateSource";
+    const batchPref = "extensions.zotero.bilingualreader.maxBatchParagraphs";
+    const rotationPref = "extensions.zotero.bilingualreader.freeRotation";
+    const concurrencyPref = "extensions.zotero.bilingualreader.maxConcurrent";
+    const keys = [enginePref, servicePref, batchPref, rotationPref, concurrencyPref];
+    const previous = keys.map(key => Zotero.Prefs.get(key, true));
+    const originalPlugin = (Zotero as any).PDFTranslate;
+    const samples = [
+      ["An excess of loss-of-cysteine variants was observed in the S group (63 vs 20%, p = 0.004).",
+        "S 组的半胱氨酸缺失变异更多（63 对 20%，p = 0.004）。"],
+      ["Rare coding variants", "罕见编码变异"],
+      ["The preliminary WES simulation used 51 patients to detect 50 to 100% of the modifier genes (Figure S4).",
+        "在初步 WES 模拟中，51 名患者可检出 50 至 100% 的修饰基因（图 S4）。"],
+      ["WES identified 50,000 variants. SKAT-O yielded the lowest P-value (1.4 × 10−4) for TUBGCP2.",
+        "WES 检出 50,000 个变异。SKAT-O 得到 TUBGCP2 最低 P 值（1.4 × 10−4）。"],
+      ["The study compared two groups.", "研究比较了两组。"],
+      ["The next section presents the results.", "下一节介绍结果。"],
+    ];
+    const root = doc.querySelector("#sdt-content")!;
+    const container = doc.createElement("section");
+    const sampleElements = samples.map(([text], i) => {
+      const wrapper = doc.createElement("section");
+      const source = doc.createElement(i === 1 ? "h2" : "p");
+      source.dataset.refPath = String(901 + i);
+      source.textContent = text;
+      wrapper.append(source);
+      container.append(wrapper);
+      return wrapper;
+    });
+    root.prepend(container);
+    let finish: (() => void) | undefined;
+    let started: (() => void) | undefined;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const alerts: string[] = [];
+    const workingReader = {
+      itemID: attachment.id,
+      _internalReader: reader._internalReader,
+      _iframeWindow: { document: reader._iframeWindow.document, alert: (message: string) => alerts.push(message) },
+    };
+    let task: Promise<void> | undefined;
+    function assertTranslations(): void {
+      const blocks = [...container.querySelectorAll(".bilingual-reader-translation")];
+      assert.deepEqual(blocks.map(block => block.textContent), samples.map(([, translated]) => translated));
+      assert.isTrue(blocks.every(block => block.getAttribute("data-state") === "done"));
+    }
+    try {
+      clearTranslationCache();
+      Zotero.Prefs.set(enginePref, "pdftranslate", true);
+      Zotero.Prefs.set(servicePref, "bing", true);
+      Zotero.Prefs.set(batchPref, 1, true);
+      Zotero.Prefs.set(rotationPref, false, true);
+      Zotero.Prefs.set(concurrencyPref, 4, true);
+      (Zotero as any).PDFTranslate = { api: { translate: async (text: string) => {
+        const sample = samples.find(([source]) => source === text);
+        if (sample?.[0] === samples[0][0]) {
+          started?.();
+          await blocked;
+        }
+        return { status: "success", result: sample?.[1] || "合成测试译文。", service: "bing" };
+      } } };
+      task = toggleBilingualReading(workingReader);
+      await Promise.race([entered, Zotero.Promise.delay(12000).then(() => { throw new Error("Source paragraph not requested"); })]);
+      assert.isAtMost(container.querySelectorAll(".bilingual-reader-translation").length, 4,
+        "Pending paragraphs should only create placeholders up to the worker limit");
+      const replacement = sampleElements[0].cloneNode(true);
+      sampleElements[0].replaceWith(replacement);
+      finish?.();
+      await task;
+      assertTranslations();
+      const newWrapper = replacement.cloneNode(true) as HTMLElement;
+      newWrapper.querySelector(".bilingual-reader-translation")?.remove();
+      (replacement as HTMLElement).replaceWith(newWrapper);
+      for (let i = 0; i < 60 && !newWrapper.querySelector(".bilingual-reader-translation"); i++) {
+        await Zotero.Promise.delay(20);
+      }
+      assertTranslations();
+      assert.isEmpty(alerts);
+    } finally {
+      finish?.();
+      await task;
+      await toggleBilingualReading(workingReader);
+      (Zotero as any).PDFTranslate = originalPlugin;
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) Zotero.Prefs.clear(key, true);
+        else Zotero.Prefs.set(key, previous[index], true);
+      });
+      container.remove();
     }
   });
 

@@ -10,21 +10,21 @@
 
 > 本插件由 GPT 编写。
 
-## 0.6.0-beta 新功能
+## 0.6.1 新功能
 
 - 阅读模式里的图表加载失败时，从原 PDF 按坐标在本机补绘。
-- PDF 导出默认上下对照，可切换成左侧原 PDF、右侧可搜索译文。沿用原来的 🖨️ 按钮，无需额外排版服务。
+- 🖨️ 可导出 Zotero 阅读模式上下对照，或选择 BelinDoc、PaddleOCR、PDF2zh 生成左右对照。PDF 自动保存到文献主条目。
 - Zotero 阅读模式不可用时，可用已配置的 MinerU 接替解析。上传原 PDF 前会征求确认。
 - 保留 Translate for Zotero 为默认引擎，沿用已保存的选择。新增独立服务配置、智谱 GLM-4.7-Flash，以及引擎旁的连接测试结果。
-- 设置自动保存。可选择翻译整篇或跳过末页和参考文献，也可调整缓存段数。
+- 默认并发 4、请求启动间隔 100 毫秒。免费引擎按服务限流，导出时可点击圆形进度按钮停止。
 
-Beta 如遇不稳定，可从 Releases 下载并重新安装 [v0.5.2 稳定版](https://github.com/quillamio/bilingual-reader/releases/tag/v0.5.2)。
+最新版可从 [GitHub Releases](https://github.com/quillamio/bilingual-reader/releases/latest) 下载。
 
 ## 主要功能
 
 - 🀄 一键开启 / 关闭 Zotero 原有阅读模式的段落中英对照。
 - **MinerU 阅读回退**：Zotero 阅读模式打不开或没有正文时，可以确认上传原 PDF 至 MinerU，继续上下双语阅读。
-- **双语 PDF 导出**：默认上下对照，可切换为左侧原 PDF、右侧可搜索译文。支持 PDF.js、Docling、MinerU、Mistral OCR 和 LlamaParse 解析。
+- **双语 PDF 导出**：默认上下对照。左右对照可选择 BelinDoc、PaddleOCR 或本机 PDF2zh。
 - 默认使用 **Translate for Zotero** 当前配置的翻译服务。也可选内置 Google 翻译（免 API Key）、Bing、Ollama 等引擎。
 - 可选 **Ollama** 本地或云端模型。
 - 自动缓存已完成译文，默认最多 1500 段，可调整段数。
@@ -56,7 +56,7 @@ Beta 如遇不稳定，可从 Releases 下载并重新安装 [v0.5.2 稳定版](
 3. 等待 Zotero 生成阅读模式结构化文本。
 4. 中文译文会显示在对应英文段落下方。
 5. 点击 **🔄** 可重新调度翻译。
-6. 在设置中选择 **上下对照**（默认）或 **左右对照（原 PDF｜译文）**，然后点 **🖨️** 将 PDF 存为文献附件。左右对照逐页配对。左侧保留原始 PDF 的版面、图表及可选文字，右侧按原 PDF 坐标放入可搜索的译文，保留双栏、图表和分页。独立小标题单段加粗，导出时会按原 PDF 文本区域补译阅读模式漏掉的正文、标题和图注。右页的底图以图像嵌入。译文无法原位放入时，会流到对应的续页。每张原始 PDF 页面只在左侧出现一次。内置解析无需配置，复杂或扫描版可选 MinerU；Docling 和其他解析器仍可从设置中选择。
+6. 点击 **🖨️** 选择本次导出。**上下对照** 使用 Zotero 阅读模式中的原文、译文和图表。**左右对照** 可选 BelinDoc、PaddleOCR 或本机 PDF2zh。云端服务首次使用需填写凭据。生成的 PDF 自动添加到当前文献主条目。
 
 可以配置：
 
@@ -69,11 +69,11 @@ Beta 如遇不稳定，可从 Releases 下载并重新安装 [v0.5.2 稳定版](
 - 单次合并段落数；
 - 请求超时；
 - 连续失败后暂停；
-- 翻译缓存段数与清理。
+- 翻译缓存段数和段落级断点续传。
 
 ## 内置翻译引擎设置
 
-在 Zotero 设置 → 中英对照 → 翻译后端，选择所需服务。免费服务可直接使用；需要 API Key 的服务必须填写各自的有效凭据。模型和端点等参数互相隔离，同一时间只使用所选服务。
+在 Zotero 设置 → 中英对照 → 翻译后端，选择所需服务。免费服务可直接使用；需要 API Key 的服务必须填写各自的有效凭据。模型和端点各自配置。免费引擎失败后会自动尝试其他免费服务，相关服务会收到待翻译段落。Translate for Zotero 使用其当前翻译服务，使用 Google 或 Bing 时会尝试合并短段落并逐段校验。翻译后端下方默认开启免费网页引擎轮替。每个服务保持单并发，Google 两个入口共用限流。
 
 **医学论文翻译建议**：优先测试 Google 以获得无需密钥的基本体验；专业医学术语可选择有道智云的“medicine”领域，或按需使用 Qwen-MT、Gemini、Claude 等服务，但应在论文关键结论、剂量、统计学方向等处人工核对。任何在线翻译都会将待翻译段落传输到外部服务，处理未发表或敏感资料时建议优先使用本地 Ollama / LibreTranslate / NLLB。
 
@@ -81,23 +81,7 @@ Beta 如遇不稳定，可从 Releases 下载并重新安装 [v0.5.2 稳定版](
 
 ## PDF 解析与导出（预览版）
 
-🀄 开启上下双语阅读，🖨️ 导出。解析引擎收在「解析和导出设置」下。PDF.js 默认，不要求云端密钥。Docling 需本机运行 Python 服务（见 docs/native-pdfjs-docling.md）。
-
-| 解析器 | 配置 | 申请/API 文档 |
-| --- | --- | --- |
-| PDF.js | 无 | Zotero 普通 PDF 页面 |
-| Docling | 本机 HTTP 地址 | https://github.com/docling-project/docling |
-| MinerU | Token，vlm / pipeline | https://mineru.net/apiManage/token |
-| Mistral OCR | API Key，mistral-ocr-latest（默认） | https://console.mistral.ai/ |
-| LlamaParse | API Key，fast / cost_effective / agentic / agentic_plus | https://cloud.llamaindex.ai/ |
-
-各 API Key 独立保存在 Zotero 本地偏好中（非系统钥匙串），可清空。云服务每次上传原始 PDF 前需用户确认；可能计费，敏感未发表资料建议本地解析。初版云解析限制 30 MB；MinerU 使用 v4 批量上传与任务轮询，Mistral 返回每页 OCR Markdown，LlamaParse 使用 v2 文件解析任务。解析错误可显式回退本地 PDF.js；尚未使用真实付费账户完成全部端到端验证。PDF 解析和文字翻译是不同服务，需分别配置。
-
-**MinerU 阅读回退**：在「设置 → 中英对照 → 解析和导出设置」选择 MinerU，填写 Token。导出会复用已完成的解析和译文。上下版导出解析后的双语文本，左右版可复用与原 PDF 文字层匹配的 MinerU 译文。
-
-**左右对照 PDF 正文覆盖**：以原始 PDF 的文字块为准核对译文。仅在原文文字匹配时复用阅读模式的译文，缺失块由选定的翻译引擎补译。若仍有未完成的文字块，导出前会提示涉及的页码和数量。
-
-**🖨️ Zotero 阅读模式上下对照导出**：清理读者视口的固定高度、裁切与位置样式，统一 A4 边距，等待 HTML 完全加载才打印。导出会主动渲染尚未滚动到的 Zotero 原始 PDF 图表区域，并将图片直接嵌入双语正文。
+默认使用 Translate for Zotero 在原生阅读模式显示上下译文。导出上下对照时，插件为打印重新排版，并从原始 PDF 补渲染尚未载入的图表。阅读器工具栏显示每篇文献的导出进度。多篇文献可在不同标签页并行导出，PaddleOCR 在插件内最多同时运行两篇，BelinDoc 以账户额度为准且插件内最多同时运行三篇。超出并行上限的任务自动排队。
 
 PDF 合并后重新读取校验总页数，导入 Zotero 为新附件；不覆盖原文件。CI 包含真实打印样本的独立渲染检查。
 
@@ -154,7 +138,7 @@ AGPL-3.0-or-later。Google / Bing 与其余服务适配器参考并改编自
 - [ReadIN 译读](https://github.com/phoenix8701-ctrl/readin-yidu)（AGPL-3.0）：参考整页双语阅读及回存 Zotero 的交互；本次未复制代码。
 - [Zotero Figure](https://github.com/MuiseDestiny/zotero-figure) 提供了从原 PDF 按区域裁图和按需渲染的设计参考。
 - [Zotero Interlinear](https://github.com/Muanyan-mjq/zotero-interlinear) 与 [ChanceZhangcr 的 Bilingual Reader](https://github.com/ChanceZhangcr/zotero-bilingual-reader) 提供了阅读模式重排、左右配对与可搜索 PDF 导出的设计参考。
-- [Zotero PDF2zh（guaguastandup 及贡献者）](https://github.com/guaguastandup/zotero-pdf2zh)（AGPL-3.0）：曾用于项目的左右对照导出实现。
+- [Zotero PDF2zh（guaguastandup 及贡献者）](https://github.com/guaguastandup/zotero-pdf2zh)（AGPL-3.0）：本机左右对照导出可复用其 Server、翻译引擎和语言设置。
 - [PDFMathTranslate-next](https://github.com/PDFMathTranslate/PDFMathTranslate-next) 与 [BabelDOC](https://github.com/funstory-ai/BabelDOC)：曾为 Zotero PDF2zh 集成提供排版翻译引擎。BabelDOC 的按页按块处理中间结构为本版导出覆盖检查提供了设计参考。
 - [Zotero 的 Make It Red 示例](https://github.com/zotero/make-it-red) 提供了插件启动代码的基础。
 - [Google Noto Emoji](https://github.com/googlefonts/noto-emoji)（Apache-2.0）提供了麻将红中图标。
@@ -162,19 +146,19 @@ AGPL-3.0-or-later。Google / Bing 与其余服务适配器参考并改编自
 
 ### 左右对照直接生成（实验性）
 
-设置 → 双语阅读与 PDF 导出 → 解析和导出设置 → 左右对照生成方式。自动模式优先使用 pdf-lib 和 @pdf-lib/fontkit 直接写入可检索的中文文字对象，缺字或生成失败时逐页回退到兼容打印。仅直接生成模式用于诊断，不静默回退。左侧原页保持矢量内容，右侧使用现有安全遮盖后的原页图像，无法安全放回原位的译文放到续页；右侧底图不是全矢量。上下对照默认仍使用旧打印路径。
+PaddleOCR 左右对照导出优先使用 pdf-lib 和 @pdf-lib/fontkit 直接写入可检索的中文文字对象，缺字或生成失败时逐页回退到兼容打印。左侧嵌入原始 PDF 页面。右侧在页面图像上放入可检索译文，无法安全放回原位的译文排到续页。
 
-构建时通过 `npm run prepare:pdf-font` 获取固定提交的 [Noto Sans CJK SC](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78)（SIL Open Font License 1.1），校验原始 Git blob 哈希，并将字体和许可证随 XPI 打包。导出期间不下载字体，也不上传 PDF。感谢 Noto CJK、[pdf-lib](https://github.com/Hopding/pdf-lib) 及 [@pdf-lib/fontkit](https://github.com/Hopding/fontkit) 项目。字体原始授权见插件内 fonts/OFL-NotoCJK.txt。
+构建时通过 `npm run prepare:pdf-font` 获取固定提交的 [Noto Sans CJK SC](https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78)（SIL Open Font License 1.1），校验原始 Git blob 哈希，并将字体和许可证随 XPI 打包。排版使用安装包内的字体。感谢 Noto CJK、[pdf-lib](https://github.com/Hopding/pdf-lib) 及 [@pdf-lib/fontkit](https://github.com/Hopding/fontkit) 项目。字体原始授权见插件内 fonts/OFL-NotoCJK.txt。
 
 ### BelinDoc 云端整篇导出（实验性）
-选择设置中的 BelinDoc 导出服务，填写 [官方开发者中心](https://belindoc.com/docs) API Key 和 getModelList 返回的模型版本。默认仍是本地导出。用户首先确认上传整篇原始 PDF，然后确认模型额度系数和 OCR，再提交一次任务。支持左右对照、上下对照、仅译文。共享官网额度和水印规则，不承诺无限免费；当前本地限制 30 MB。API Key 保存在本地首选项，勿共享配置文件。云端取消不保证停止计费或删除上传文件，失败/超时后先查服务历史。云端输出不能继承本地科学符号校验、跳页、段落缓存或断点。提交响应没有批次号时，插件按本次生成的唯一文件名从任务历史找回已接受的任务。整个流程只提交一次。
+在插件设置填入 [BelinDoc API Key](https://belindoc.com/docs)，点击 **🖨️** 后选择「左右对照 · BelinDoc」。插件自动选择模型并检测 OCR。选择导出后提交一次任务，下载译文并按页与原始 PDF 左右配对。服务使用账户额度和官方水印规则，当前插件限制为 30 MB。
 
 ### 新增本地与云端后端（实验性）
 详见 [安装、配置及隐私说明](docs/external-backends.md)。BabelDOC/PDF2zh-next 需自行安装并启动本机桥接；PaddleOCR、Doc2X、Mathpix 为云端解析；SiliconFlow、OpenRouter、Google Cloud 为独立段落翻译服务。Doclingo 官方接口文档待取得，未伪造协议。上述服务不保证免费。
 
 ### PaddleOCR 扫描件解析
 
-在「Zotero 设置 → 中英对照 → 阅读与导出」选择「左右对照」，再选 PaddleOCR 并填入 AI Studio Access Token。打开 PDF 后点击打印按钮。默认模型为 PaddleOCR-VL-1.6。插件会先询问是否上传整个 PDF，然后解析页面结构，再使用已配置的翻译引擎生成译文。左右对照使用可验证的 OCR 文字框定位。坐标不可靠时，译文放入续页。详见 [PaddleOCR 官方 API](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html)。
+在插件设置填入 PaddleOCR Access Token，点击 **🖨️** 后选择「左右对照 · PaddleOCR」。插件使用 PaddleOCR-VL-1.6 识别原始 PDF，再用当前翻译引擎生成译文。可用的 OCR 文字框用于定位右侧译文，其余译文排到续页。详见 [PaddleOCR 官方 API](https://www.paddleocr.ai/latest/en/version3.x/inference_deployment/serving/paddleocr_official_api/overview.html)。
 
 ### 第三方来源补充
 - [zotero-fulltext-pdf-translate](https://github.com/coderirse/zotero-fulltext-pdf-translate)：参考其阅读器外独立运行全文引擎、左右并排和挂回 Zotero 附件的流程。

@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
@@ -28,6 +29,17 @@ async function verifyPair(original, count) {
   assert.ok(doc.getPages().every(p => p.getWidth() > p.getHeight()));
   assert.equal(digest(original), before);
 }
+test("accepts source and generated PDF bytes from a different window realm", async () => {
+  const original = await makePDF(1);
+  const translated = await makePDF(1);
+  const fromAnotherWindow = bytes => runInNewContext("new Uint8Array(bytes)", { bytes });
+  const foreignOriginal = fromAnotherWindow(original);
+  assert.equal(foreignOriginal instanceof Uint8Array, false);
+  await assert.rejects(PDFDocument.load(foreignOriginal), /actually of type `NaN`/);
+  async function* pages() { yield { pageIndex: 0, bytes: fromAnotherWindow(translated) }; }
+  const paired = await PDFDocument.load(await composeSideBySidePDF(foreignOriginal, pages(), 1));
+  assert.equal(paired.getPageCount(), 1);
+});
 test("Issue 33: actual pdf-lib composition, 12 pages, missing and overflow translations", async () => {
   await verifyPair(await makePDF(12), 12);
 });

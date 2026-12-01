@@ -11,7 +11,7 @@ import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
  * Zotero renders source-PDF figure crops only as they approach the viewport.
  * Prepare those crops before taking the export snapshot.
  */
-import { recoverReadingFigure } from "./pdfReadingFigures";
+import { recoverReadingFigure, registerGraphicalAbstractCrops } from "./pdfReadingFigures";
 
 export interface ExportAssetReport {
   imageElements: number;
@@ -31,6 +31,7 @@ function exportElements<T extends Element>(root: HTMLElement, selector: string):
 
 /** Ask the native SDT view to render offscreen source crops before cloning. */
 export async function preparePDFExportFigures(view: any, root: HTMLElement, reader: any, task?: PDFExportTask): Promise<void> {
+  registerGraphicalAbstractCrops(view, root);
   const pending = exportElements<HTMLElement>(
     root, 'figure.sdt-source-crop[data-source-crop-state="ready"], ' +
       'figure.sdt-source-crop[data-source-crop-state="loading"], ' +
@@ -38,6 +39,7 @@ export async function preparePDFExportFigures(view: any, root: HTMLElement, read
       'figure.sdt-source-crop[data-source-crop-state="loaded"]',
   );
   for (const figure of pending) {
+    if (figure.hidden && figure.dataset.bilingualGraphicFragment === "true") continue;
     task?.throwIfCancelled();
     let expired = false;
     const render = async () => {

@@ -8,6 +8,7 @@ declare namespace _ZoteroTypes {
   interface Prefs {
     PluginPrefsMap: {
       "engine": string;
+      "freeRotation": boolean;
       "native.backend": string;
       "export.layout": string;
       "native.doclingURL": string;
@@ -22,6 +23,7 @@ declare namespace _ZoteroTypes {
       "skipLastPages": number;
       "translateAllPages": boolean;
       "cacheMaxEntries": number;
+      "checkpoint.enabled": boolean;
     };
   }
 }

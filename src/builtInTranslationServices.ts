@@ -99,7 +99,7 @@ async function translateWithGoogle(
     const xhr = await Zotero.HTTP.request(
       "GET",
       `${origin}/translate_a/single?${query.toString()}`,
-      { responseType: "json", timeout: getRequestTimeoutMs() },
+      { responseType: "json", timeout: getRequestTimeoutMs(), errorDelayMax: 0 },
     );
     if (xhr?.status !== 200) throw translationHTTPError(xhr) || new Error("Google 翻译请求失败。");
     return parseGoogleTranslation(xhr.response);
@@ -122,7 +122,7 @@ async function translateWithBing(text: string): Promise<string> {
     },
     body: JSON.stringify([text]),
     responseType: "json",
-    timeout: getRequestTimeoutMs(),
+    timeout: getRequestTimeoutMs(), errorDelayMax: 0,
   });
   if (xhr?.status !== 200) throw translationHTTPError(xhr) || new Error("Bing 翻译请求失败。");
   return parseBingTranslation(xhr.response);

@@ -24,7 +24,78 @@ function sourceRegions(view: any, figure: HTMLElement): Map<number, number[]> {
   return regions;
 }
 
+interface GraphicalCrop {
+  pageIndex: number;
+  rect: number[];
+  fragments: HTMLElement[];
+}
+const graphicalCrops = new WeakMap<HTMLElement, GraphicalCrop>();
+
+/** Repair a composite graphical abstract that SDT divided into overlapping crops. */
+export function registerGraphicalAbstractCrops(view: any, root: Element): void {
+  const structure = view?.getData?.()?.structure || view?._structure;
+  const blocks = structure?.content;
+  if (!Array.isArray(blocks)) return;
+  const sources = Array.from(root.querySelectorAll("[data-ref-path]")) as HTMLElement[];
+  const elements = new Map(sources.map(element => [element.dataset.refPath, element] as const));
+  for (const [index, heading] of blocks.entries()) {
+    if (heading?.type !== "heading" || !/^(?:structured\s+)?graphical abstract\b/iu.test(
+      (heading.content || []).map((part: { text?: string }) => part.text || "").join("").trim(),
+    )) continue;
+    const anchor = heading.anchor?.pageRects?.[0];
+    const pageIndex = anchor?.[0];
+    const page = structure.catalog?.pages?.[pageIndex]?.viewRect;
+    if (!Number.isInteger(pageIndex) || !page || page.length !== 4) continue;
+    const [left, bottom, right, top] = page;
+    const width = right - left;
+
+    // The damaged vertical strip and the main graphic occur in an auxiliary
+    // run on the same page. Do not merge normal, independent figures.
+    for (let i = index + 1; i < Math.min(blocks.length, index + 20); i++) {
+      const block = blocks[i];
+      const rect = block?.anchor?.pageRects?.find((entry: number[]) => entry[0] === pageIndex);
+      if (!rect || (block.type === "heading" && !/^key\s+(?:question|finding)\b/iu.test(
+        (block.content || []).map((part: { text?: string }) => part.text || "").join("").trim(),
+      ))) break;
+      if (block.type !== "image" || block.flowClass !== "auxiliary") continue;
+      const figure = elements.get(String(i));
+      if (!figure?.matches(CROP_SELECTOR) || graphicalCrops.has(figure)) break;
+      const [, x1, y1, x2, y2] = rect;
+      if (!((x1 < left - 1 || x2 > right + 1) && x2 - x1 < 0.45 * width)) break;
+
+      const fragments: HTMLElement[] = [];
+      let graphicBottom: number | undefined;
+      let graphicRight: number | undefined;
+      for (let j = i + 1; j < blocks.length && blocks[j]?.flowClass === "auxiliary"; j++) {
+        const entry = blocks[j].anchor?.pageRects?.find((r: number[]) => r[0] === pageIndex);
+        if (!entry) break;
+        const [, l, b, r, t] = entry;
+        if (blocks[j].type === "image" && r - l >= 0.55 * width && l < x2 && r > x1 && b > y1 && t < y2) {
+          graphicBottom = b;
+          graphicRight = r;
+        } else if (graphicBottom !== undefined && l >= left && r <= right && t <= graphicBottom && graphicBottom - t <= 26) {
+          graphicBottom = b;
+        } else if (graphicBottom !== undefined || blocks[j].type !== "caption") break;
+        const fragment = elements.get(String(j));
+        if (fragment) fragments.push(fragment);
+      }
+      if (graphicBottom !== undefined && graphicRight !== undefined) {
+        const margin = Math.max(0, Math.min(anchor[1] - left, width / 10));
+        const region = [left + margin, Math.max(bottom, graphicBottom - 12),
+          Math.min(right, Math.max(right - margin, graphicRight + 12)), Math.min(top, y2 + 9)];
+        graphicalCrops.set(figure, { pageIndex, rect: region, fragments });
+        for (const fragment of fragments) fragment.dataset.bilingualGraphicFragment = "true";
+      }
+      break;
+    }
+  }
+}
+
 function needsRecovery(figure: HTMLElement): boolean {
+  if (figure.dataset.bilingualGraphicFragment === "true") return false;
+  if (graphicalCrops.has(figure) && figure.dataset.bilingualGraphicalAbstract !== "true") {
+    return ["loaded", "unavailable"].includes(figure.dataset.sourceCropState || "");
+  }
   if (figure.dataset.sourceCropState === "unavailable") return true;
   if (figure.dataset.sourceCropState !== "loaded") return false;
   const images = [...figure.querySelectorAll<HTMLImageElement>(".sdt-source-crop-pages img")];
@@ -47,7 +118,8 @@ export function recoverReadingFigure(
     const container = figure.querySelector(".sdt-source-crop-pages");
     if (!container) return;
     attempted.add(figure);
-    const regions = sourceRegions(view, figure);
+    const composite = graphicalCrops.get(figure);
+    const regions = composite ? new Map([[composite.pageIndex, composite.rect]]) : sourceRegions(view, figure);
     if (!regions.size) return;
 
     const crops = [];
@@ -56,7 +128,7 @@ export function recoverReadingFigure(
       const src = await renderPDFRegion(reader, pageIndex, rect);
       if (!src) continue;
       const image = doc.createElement("img");
-      image.alt = "";
+      image.alt = composite ? "Graphical abstract" : "";
       image.src = src;
       await image.decode();
       const page = doc.createElement("div");
@@ -71,6 +143,10 @@ export function recoverReadingFigure(
       container.replaceChildren(...crops);
       figure.classList.add("sdt-source-crop-reserved");
       figure.dataset.sourceCropState = "loaded";
+      if (composite) {
+        figure.dataset.bilingualGraphicalAbstract = "true";
+        for (const fragment of composite.fragments) fragment.hidden = true;
+      }
     }
   }).catch(error => {
     if (!cancelled() && !view?._destroyed) Zotero.logError(error as Error);
@@ -85,6 +161,7 @@ export function recoverReadingFigure(
 
 /** Recover failed figures only as they approach the visible reading area. */
 export function observeReadingFigures(reader: any, view: any, root: Element, win: Window): () => void {
+  registerGraphicalAbstractCrops(view, root);
   const mainWindow = Zotero.getMainWindow() as any;
   let disposed = false;
   const candidates = new Set<HTMLElement>();

@@ -1,8 +1,8 @@
 import { assert } from "chai";
 import { config } from "../package.json";
-import { refreshBilingualReading, toggleBilingualReading } from "../src/bilingualReader";
+import { refreshBilingualReading, toggleBilingualReading, translateTextRouted } from "../src/bilingualReader";
 import {
-  getCacheMaxEntries, getEngine, getTranslationPageCount, migrateLegacyPreferences, setCacheMaxEntries,
+  createTranslationRotation, getCacheMaxEntries, getEngine, getRouteEngines, getTranslationPageCount, migrateLegacyPreferences, setCacheMaxEntries,
   setTranslateAllPages,
 } from "../src/settings";
 import { renderReaderToolbar } from "../src/readerToolbar";
@@ -86,6 +86,9 @@ describe("startup", function () {
       assert.notExists(win?.document.getElementById("bilingualreader-pdftranslate-policy"));
       assert.equal(win?.document.getElementById("bilingualreader-pdftranslate-status")?.textContent,
         "使用 Translate for Zotero 2.4.8 的默认服务。");
+      assert.equal(input("max-concurrent").value, "4");
+      assert.equal(input("max-concurrent").max, "6");
+      assert.equal(input("request-gap").value, "100");
       const speed = win!.document.getElementById("bilingualreader-speed-section")!;
       const speedRow = speed.querySelector("hbox")!;
       for (let attempt = 0; attempt < 50 && win!.getComputedStyle(speedRow).marginBlockEnd === "0px"; attempt++) {
@@ -93,14 +96,16 @@ describe("startup", function () {
       }
       assert.equal(win!.getComputedStyle(speedRow).marginBlockEnd, "4px");
       assert.equal(win!.getComputedStyle(speed.querySelector("h3")!).marginBlockStart, "0px");
-      const layout = win?.document.getElementById("bilingualreader-export-layout") as HTMLSelectElement;
-      assert.equal(layout.value, "stacked");
-      assert.deepEqual(Array.from(layout.options, (option) => option.value), ["stacked", "side-by-side"]);
+      assert.notExists(win?.document.getElementById("bilingualreader-export-layout"));
       assert.equal(Array.from(engine!.options).find((option) => option.value === "glm47flash")?.label,
         "智谱 GLM-4.7-Flash");
+      const rotation = input("free-rotation");
+      assert.isTrue(rotation.checked);
+      assert.isTrue(rotation.closest("groupbox")?.contains(engine));
+      assert.isTrue((win?.document.getElementById("bilingualreader-advanced-settings") as HTMLDetailsElement).open);
       assert.notExists(win?.document.getElementById("bilingualreader-pdf-layout"));
       assert.notExists(win?.document.getElementById("bilingualreader-pdf2zh-url"));
-      assert.isFalse((win?.document.getElementById("bilingualreader-pdf-troubleshooting") as HTMLDetailsElement).open);
+      assert.notExists(win?.document.getElementById("bilingualreader-pdf-troubleshooting"));
       assert.notExists(win?.document.getElementById("bilingualreader-export-original-appendix"));
       assert.notExists(win?.document.getElementById("bilingualreader-use-original-export"));
       assert.notExists(win?.document.getElementById("bilingualreader-save"));
@@ -377,8 +382,8 @@ describe("startup", function () {
   it("automatically saves valid edits and restores them when preferences reopen", async function () {
     this.timeout(10000);
     const prefix = "extensions.zotero.bilingualreader.";
-    const keys = ["engine", "skipLastPages", "native.doclingURL", "ollama.model",
-      "export.layout", "translateAllPages", "cacheMaxEntries"];
+    const keys = ["engine", "skipLastPages", "ollama.model",
+      "translateAllPages", "cacheMaxEntries"];
     const previous = keys.map((key) => Zotero.Prefs.get(prefix + key, true));
 
     async function openSettings() {
@@ -402,9 +407,6 @@ describe("startup", function () {
 
       edit("engine", "ollama", "change");
       assert.equal(Zotero.Prefs.get(prefix + "engine", true), "ollama");
-      edit("docling-url", "https://example.com", "input");
-      assert.equal(control("docling-url").getAttribute("aria-invalid"), "true");
-      assert.equal(Zotero.Prefs.get(prefix + "native.doclingURL", true), previous[2]);
 
       edit("skip-last-pages", "2", "input");
       edit("skip-last-pages", "", "input");
@@ -421,8 +423,6 @@ describe("startup", function () {
       assert.equal(getCacheMaxEntries(), 1500);
       edit("cache-max-entries", "2500", "change");
       assert.equal(getCacheMaxEntries(), 2500);
-      edit("export-layout", "side-by-side", "change");
-      assert.equal(Zotero.Prefs.get(prefix + "export.layout", true), "side-by-side");
       control("ollama-model").focus();
       edit("ollama-model", "autosave-test-model", "input");
 
@@ -431,7 +431,6 @@ describe("startup", function () {
       assert.equal(control("engine").value, "ollama");
       assert.equal(control("skip-last-pages").value, "3");
       assert.equal(control("ollama-model").value, "autosave-test-model");
-      assert.equal(control("export-layout").value, "side-by-side");
       assert.isTrue(control("translate-all-pages").checked);
       assert.isFalse(control("translate-non-references").checked);
       assert.isTrue(control("skip-last-pages").disabled);
@@ -449,51 +448,88 @@ describe("startup", function () {
     }
   });
 
-  it("defaults to Zotero reading and shows only the selected side-by-side provider settings", async function () {
+  it("saves and tests the cloud credentials without submitting a PDF", async function () {
     this.timeout(10000);
     const prefix = "extensions.zotero.bilingualreader.";
-    const keys = ["engine", "export.layout", "export.provider"];
+    const keys = ["belindoc.key", "native.cloud.paddleocr.key"];
+    const originalRequest = Zotero.HTTP.request;
+    const requests: { method: string; url: string; options: any }[] = [];
     const previous = keys.map(key => Zotero.Prefs.get(prefix + key, true));
-    for (const key of keys) Zotero.Prefs.clear(prefix + key, true);
     const win = Zotero.Utilities.Internal.openPreferences("bilingual-reader-preferences")!;
-    const control = (id: string) => win.document.getElementById("bilingualreader-" + id) as HTMLSelectElement;
-    const edit = (id: string, value: string) => {
-      const field = control(id);
-      field.value = value;
-      field.dispatchEvent(new win.Event("change"));
-    };
+    const control = (id: string) => win.document.getElementById("bilingualreader-" + id) as HTMLInputElement;
     try {
       for (let i = 0; i < 100 && control("settings-root")?.dataset.initialized !== "true"; i++) {
         await Zotero.Promise.delay(50);
       }
       assert.equal(control("engine").value, "pdftranslate");
-      assert.equal(control("export-layout").value, "stacked");
-      assert.isTrue(control("side-settings").hidden);
-      edit("export-layout", "side-by-side");
-      assert.isFalse(control("side-settings").hidden);
-      const providers = {belindoc:"belin-section",paddleocr:"cloud-paddleocr-section",localpdf:"localpdf-section"};
-      for (const [provider, section] of Object.entries(providers)) {
-        edit("export-provider",provider);
-        assert.equal(Zotero.Prefs.get(prefix + "export.provider", true),provider);
-        for (const id of Object.values(providers)) assert.equal(control(id).hidden,id!==section);
+      Zotero.HTTP.request = (async (method: string, url: string, options: any) => {
+        requests.push({ method, url, options });
+        assert.isFalse(options.followRedirects);
+        if (url.startsWith("https://belindoc.com/")) return {
+          status: 200, response: options.headers["X-Api-Key"] === "ft_synthetic"
+            ? { code: "200", data: { userId: 1, translateQuota: 0 } } : { code: "30306" },
+        };
+        assert.match(url, /^https:\/\/paddleocr\.aistudio-app\.com\/api\/v2\/ocr\/jobs\/[\da-f-]{36}$/u);
+        const token = options.headers.Authorization;
+        if (token === "Bearer synthetic-paddle") return { status: 404, response: { code: 11001 } };
+        if (token === "Bearer generic-404") return { status: 404, response: { code: 404 } };
+        return { status: 401, response: { code: 401 } };
+      }) as typeof originalRequest;
+      const waitFor = async (service: string, state: string) => {
+        const status = control(service + "-status");
+        for (let i = 0; i < 50 && status.dataset.state !== state; i++) await Zotero.Promise.delay(20);
+        assert.equal(status.dataset.state, state, status.textContent || "");
+        return status.textContent;
+      };
+      const cases = [
+        ["belin", "belin-key", "ft_synthetic", "ft_invalid"],
+        ["paddleocr", "cloud-paddleocr-key", "synthetic-paddle", "invalid-paddle"],
+      ];
+      for (const [i, [service, id, valid, invalid]] of cases.entries()) {
+        const input = control(id);
+        assert.equal(input.type, "password");
+        assert.isAbove(input.getBoundingClientRect().height, 0);
+        input.value = valid;
+        input.dispatchEvent(new win.Event("input"));
+        assert.equal(Zotero.Prefs.get(prefix + keys[i], true), previous[i]);
+        control(service + "-test").click();
+        assert.include(await waitFor(service, "success"), "点击保存");
+        assert.equal(Zotero.Prefs.get(prefix + keys[i], true), previous[i]);
+        control(service + "-save").click();
+        assert.equal(Zotero.Prefs.get(prefix + keys[i], true), valid);
+        input.value = invalid;
+        input.dispatchEvent(new win.Event("input"));
+        control(service + "-test").click();
+        assert.include(await waitFor(service, "error"), service === "belin" ? "API Key 无效" : "未接受");
+        assert.equal(Zotero.Prefs.get(prefix + keys[i], true), valid);
       }
-      edit("export-layout","stacked");
-      assert.isTrue(control("side-settings").hidden);
-      assert.equal(Zotero.Prefs.get(prefix + "export.provider", true),"localpdf");
+      control("cloud-paddleocr-key").value = "generic-404";
+      control("paddleocr-test").click();
+      assert.include(await waitFor("paddleocr", "error"), "暂时无法确认");
+      assert.equal(requests[0].method, "POST");
+      assert.equal(requests[0].url, "https://belindoc.com/api/external/user/getMyWalletInfo");
+      assert.equal(requests[0].options.body, "{}");
+      assert.equal(requests[2].method, "GET");
+      assert.isUndefined(requests[2].options.body);
+      for (const id of [
+        "export-layout", "export-provider", "localpdf-section", "stacked-help", "fallback-enabled",
+        "fallback-order", "side-renderer", "native-backend", "diagnostic-report", "clear-cache",
+        "belin-model", "belin-ocr", "cloud-paddleocr-model",
+      ]) assert.isNull(control(id), id);
     } finally {
       win.close();
-      for (const [index,key] of keys.entries()) {
-        if (previous[index] === undefined) Zotero.Prefs.clear(prefix + key,true);
-        else Zotero.Prefs.set(prefix + key,previous[index],true);
+      Zotero.HTTP.request = originalRequest;
+      for (const [index, key] of keys.entries()) {
+        if (previous[index] === undefined) Zotero.Prefs.clear(prefix + key, true);
+        else Zotero.Prefs.set(prefix + key, previous[index], true);
       }
     }
   });
 
-  it("shows inline results for GLM and MinerU and switches parser fields", async function () {
+  it("shows inline results for GLM", async function () {
     this.timeout(10000);
     const prefix = "extensions.zotero.bilingualreader.";
-    const keys = ["engine", "services.glm47flash.secret", "services.glm47flash.revision",
-      "native.backend", "native.cloud.mineru.key"];
+    const keys = ["engine", "services.glm47flash.secret", "services.glm47flash.revision"];
     const previous = keys.map((key) => Zotero.Prefs.get(prefix + key, true));
     const originalRequest = Zotero.HTTP.request;
     const requests: Array<{method: string; url: string; options: any}> = [];
@@ -517,17 +553,19 @@ describe("startup", function () {
         if (url.startsWith("https://open.bigmodel.cn/")) {
           return { status: 200, response: { choices: [{ message: { content: "患者接受了治疗。" } }] } };
         }
-        const response = options.headers.Authorization === "Bearer synthetic-mineru"
-          ? { code: 0, data: { batch_id: "test-batch", file_urls: ["https://cdn-mineru.openxlab.org.cn/test"] } }
-          : { code: "A0211" };
-        return { status: 200, response };
+        assert.fail("Unexpected GLM test endpoint");
       }) as typeof originalRequest;
 
       const engine = control("engine") as HTMLSelectElement;
       for (const id of ["cnki", "iciba", "mymemory"]) {
-        assert.include(Array.from(engine.options).find((option) => option.value === id)?.textContent, "不推荐");
+        assert.notInclude(Array.from(engine.options).find((option) => option.value === id)?.textContent, "不推荐");
       }
-      assert.include(control("dictionary-note").textContent, "Cambridge Dictionary（不推荐）");
+      const apiGroup = [...engine.querySelectorAll("optgroup")].find(group => group.label.startsWith("需 API Key"));
+      assert.exists(apiGroup);
+      assert.notInclude(apiGroup?.textContent, "不推荐");
+      assert.include(control("github-link").closest("groupbox")?.textContent, "欢迎STAR⭐️");
+      assert.include(control("dictionary-note").textContent, "Cambridge Dictionary");
+      assert.notInclude(control("dictionary-note").textContent, "不推荐");
       edit("engine", "glm47flash", "change");
       assert.equal(control("service-fields").children.length, 1);
       edit("service-field-secret", "synthetic-glm", "input");
@@ -540,27 +578,6 @@ describe("startup", function () {
       assert.equal(requests[0].options.headers.Authorization, "Bearer synthetic-glm");
       assert.equal(JSON.parse(requests[0].options.body).model, "glm-4.7-flash");
 
-      (control("pdf-troubleshooting") as HTMLDetailsElement).open = true;
-      edit("native-backend", "docling", "change");
-      assert.isFalse(control("docling-section").hidden);
-      edit("native-backend", "mineru", "change");
-      assert.isTrue(control("docling-section").hidden);
-      assert.equal(control("docling-section").getBoundingClientRect().height, 0);
-      assert.isFalse(control("cloud-mineru-section").hidden);
-      assert.include((control("mineru-link") as HTMLAnchorElement).href, "mineru.net/apiManage/");
-      edit("cloud-mineru-key", "synthetic-mineru", "input");
-      const mineruStatus = control("mineru-status");
-      assert.include(mineruStatus.textContent, "已自动保存");
-      control("test-mineru").click();
-      await waitFor(mineruStatus, "success");
-      edit("cloud-mineru-key", "expired-mineru", "input");
-      control("test-mineru").click();
-      await waitFor(mineruStatus, "error");
-      assert.include(mineruStatus.textContent, "已过期");
-      assert.deepEqual(requests.slice(1).map(({ method, url }) => [method, url]), [
-        ["POST", "https://mineru.net/api/v4/file-urls/batch"],
-        ["POST", "https://mineru.net/api/v4/file-urls/batch"],
-      ]);
     } catch (error: any) {
       assert.fail(`${String(error)}
 ${error?.stack || ""}`);
@@ -571,6 +588,63 @@ ${error?.stack || ""}`);
         if (previous[index] === undefined) Zotero.Prefs.clear(prefix + key, true);
         else Zotero.Prefs.set(prefix + key, previous[index], true);
       }
+    }
+  });
+
+  it("automatically falls back for free translation and ignores retired preferences", function () {
+    const keys = [
+      "extensions.zotero.bilingualreader.fallback.enabled",
+      "extensions.zotero.bilingualreader.fallback.order",
+      "extensions.zotero.ZoteroPDFTranslate.translateSource",
+    ];
+    const original = Zotero.Prefs.get;
+    const values = new Map<string, string | boolean>([
+      [keys[0], false], [keys[1], "cnki"], [keys[2], "google"],
+    ]);
+    try {
+      Zotero.Prefs.get = ((name: string, global?: boolean) =>
+        values.get(name) ?? original.call(Zotero.Prefs, name, global)) as typeof original;
+      assert.deepEqual(getRouteEngines("google"),
+        ["google", "bing", "tencenttransmart", "youdao", "huoshanweb", "mymemory"]);
+      assert.deepEqual(getRouteEngines("pdftranslate"),
+        ["pdftranslate", "bing", "google", "tencenttransmart", "youdao", "huoshanweb", "mymemory"]);
+      assert.deepEqual(getRouteEngines("bing").slice(0, 2), ["bing", "google"]);
+      assert.deepEqual(getRouteEngines("ollama"), ["ollama"]);
+      values.set(keys[2], "glm47flash");
+      assert.deepEqual(getRouteEngines("pdftranslate"), ["pdftranslate"]);
+    } finally {
+      Zotero.Prefs.get = original;
+    }
+  });
+
+  it("rotates free providers without double-counting Google or touching paid services", function () {
+    const original = Zotero.Prefs.get;
+    let rotation: boolean | undefined = false;
+    let selected = "google";
+    try {
+      Zotero.Prefs.get = ((name: string, global?: boolean) => {
+        if (name === "extensions.zotero.bilingualreader.freeRotation") return rotation;
+        if (name === "extensions.zotero.ZoteroPDFTranslate.translateSource") return selected;
+        return original.call(Zotero.Prefs, name, global);
+      }) as typeof original;
+      assert.isUndefined(createTranslationRotation("pdftranslate"));
+      rotation = undefined;
+      const choose = createTranslationRotation("pdftranslate")!;
+      const freeIDs = SERVICE_CATALOG.filter(service => service.group === "free").map(service => service.id);
+      const expected = freeIDs.map(id => id === "google" ? "pdftranslate" : id);
+      const count = freeIDs.length - 1;
+      const firstRound = Array.from({ length: count }, choose);
+      const secondRound = Array.from({ length: count }, choose);
+      assert.equal(firstRound[0], "pdftranslate");
+      assert.equal(secondRound[0], "googleapi");
+      assert.notInclude(firstRound, "googleapi");
+      assert.notInclude(secondRound, "pdftranslate");
+      assert.sameMembers([...new Set([...firstRound, ...secondRound])], expected);
+      assert.isUndefined(createTranslationRotation("ollama"));
+      selected = "glm47flash";
+      assert.isUndefined(createTranslationRotation("pdftranslate"));
+    } finally {
+      Zotero.Prefs.get = original;
     }
   });
 
@@ -683,6 +757,123 @@ ${error?.stack || ""}`);
     }
   });
 
+  for (const preserveBoundaries of [true, false]) {
+    it(preserveBoundaries
+      ? "translates eight reading paragraphs in three requests through Translate for Zotero"
+      : "uses individual requests when Translate for Zotero drops batch markers", async function () {
+      this.timeout(18000);
+      const enginePref = "extensions.zotero.bilingualreader.engine";
+      const selectedPref = "extensions.zotero.ZoteroPDFTranslate.translateSource";
+      const batchPref = "extensions.zotero.bilingualreader.maxBatchParagraphs";
+      const rotationPref = "extensions.zotero.bilingualreader.freeRotation";
+      const keys = [enginePref, selectedPref, batchPref, rotationPref];
+      const previous = keys.map(key => Zotero.Prefs.get(key, true));
+      const previousPDFTranslate = (Zotero as any).PDFTranslate;
+      const requests: string[] = [];
+      const sources = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"]
+        .map(word => `An original ${word} passage for translation ${preserveBoundaries ? "rapid" : "fallback"}.`);
+      const doc = Zotero.getMainWindow().document.implementation.createHTMLDocument("batched-reading");
+      const root = doc.createElement("div");
+      root.id = "sdt-content";
+      [...sources, sources[0]].forEach((text, index) => {
+        const paragraph = doc.createElement("p");
+        paragraph.dataset.refPath = String(index);
+        paragraph.textContent = text;
+        root.append(paragraph);
+      });
+      doc.body.append(root);
+      const reader = {
+        itemID: 2147483644,
+        _iframeWindow: { alert: () => undefined },
+        _internalReader: { _primarySDTView: { _iframeDocument: doc, getData: () => ({ structure: null }) } },
+      };
+      const translations = ["首段译文。", "第二段译文。", "第三段译文。", "第四段译文。", "第五段译文。", "第六段译文。", "末段译文。"];
+      try {
+        clearTranslationCache();
+        Zotero.Prefs.set(enginePref, "pdftranslate", true);
+        Zotero.Prefs.set(selectedPref, "bing", true);
+        Zotero.Prefs.set(batchPref, 4, true);
+        Zotero.Prefs.set(rotationPref, false, true);
+        (Zotero as any).PDFTranslate = {
+          api: { translate: async (text: string) => {
+            requests.push(text);
+            const markerBatch = text.includes("[[BRSEG_");
+            const result = markerBatch && !preserveBoundaries ? "标记被丢弃。"
+              : sources.reduce((value, source, index) => value.replace(source, translations[index]), text);
+            return { status: "success", result, service: "bing" };
+          } },
+        };
+        await toggleBilingualReading(reader);
+        const completed = [...doc.querySelectorAll('.bilingual-reader-translation[data-state="done"]')];
+        assert.deepEqual(completed.map(element => element.textContent), [...translations, translations[0]]);
+        assert.equal(requests[0], sources[0], "First visible paragraph has its own request");
+        assert.lengthOf(requests, preserveBoundaries ? 3 : 8);
+        assert.lengthOf(requests.filter(text => text.includes("[[BRSEG_")), preserveBoundaries ? 2 : 1);
+      } finally {
+        await toggleBilingualReading(reader);
+        (Zotero as any).PDFTranslate = previousPDFTranslate;
+        keys.forEach((key, index) => {
+          if (previous[index] === undefined) Zotero.Prefs.clear(key, true);
+          else Zotero.Prefs.set(key, previous[index], true);
+        });
+      }
+    });
+  }
+
+  it("retries a failed reading paragraph with a PDF citation without retranslating completed text", async function () {
+    this.timeout(12000);
+    const enginePref = "extensions.zotero.bilingualreader.engine";
+    const servicePref = "extensions.zotero.ZoteroPDFTranslate.translateSource";
+    const keys = [enginePref, servicePref];
+    const previous = keys.map(key => Zotero.Prefs.get(key, true));
+    const original = (Zotero as any).PDFTranslate;
+    const doc = Zotero.getMainWindow().document.implementation.createHTMLDocument("citation-retry");
+    const root = doc.createElement("div");
+    root.id = "sdt-content";
+    const sources = ["A stable reading paragraph for the citation test.",
+      "SMCHD1 expression is found in humans9–12. Studying maternal smchd1 in zebraﬁsh is dif`fi`cult."];
+    sources.forEach((source, index) => {
+      const p = doc.createElement("p");
+      p.dataset.refPath = String(index);
+      p.textContent = source;
+      root.append(p);
+    });
+    doc.body.append(root);
+    const reader = { itemID: 2147483556, _iframeWindow: { alert: () => undefined },
+      _internalReader: { _primarySDTView: { _iframeDocument: doc, getData: () => ({ structure: null }) } } };
+    const requests: string[] = [];
+    let repaired = false;
+    try {
+      clearTranslationCache();
+      Zotero.Prefs.set(enginePref, "pdftranslate", true);
+      Zotero.Prefs.set(servicePref, "glm47flash", true);
+      (Zotero as any).PDFTranslate = { api: { translate: async (text: string) => {
+        requests.push(text);
+        return { status: "success", service: "glm47flash", result: text === sources[0]
+          ? "这是一段测试译文。" : repaired
+            ? "在人类（9-12）中发现 SMCHD1 的表达。在斑马鱼中研究母源 smchd1 有困难。"
+            : "译文缺少引文。" };
+      } } };
+      await toggleBilingualReading(reader);
+      assert.equal(root.querySelectorAll('[data-state="done"]').length, 1);
+      assert.equal(root.querySelectorAll('[data-state="error"]').length, 1);
+      repaired = true;
+      requests.length = 0;
+      await refreshBilingualReading(reader);
+      assert.equal(root.querySelectorAll('[data-state="done"]').length, 2);
+      assert.lengthOf(requests, 1);
+      assert.include(requests[0], "humans 9–12");
+      assert.include(requests[0], "zebrafish is difficult");
+    } finally {
+      await toggleBilingualReading(reader);
+      (Zotero as any).PDFTranslate = original;
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) Zotero.Prefs.clear(key, true);
+        else Zotero.Prefs.set(key, previous[index], true);
+      });
+    }
+  });
+
   it("should parse built-in translation responses without accepting empty results", function () {
     assert.equal(parseGoogleTranslation([[["译文一", "first"], ["译文二", "second"]]]), "译文一译文二");
     assert.equal(
@@ -753,6 +944,70 @@ ${error?.stack || ""}`);
       (Zotero as any).PDFTranslate = previousPDFTranslate;
       if (previousEngine === undefined) Zotero.Prefs.clear(prefKey, true);
       else Zotero.Prefs.set(prefKey, previousEngine, true);
+    }
+  });
+
+  it("uses Bing when the selected Google engine returns an unusable translation", async function () {
+    this.timeout(10000);
+    const original = Zotero.HTTP.request;
+    const hosts: string[] = [];
+    try {
+      Zotero.HTTP.request = (async (_method: string, url: string) => {
+        const host = new URL(url).hostname;
+        hosts.push(host);
+        if (host === "translate.google.com") return { status: 200, response: [] };
+        if (host === "edge.microsoft.com") {
+          return { status: 200, response: [{ translations: [{ text: "这是一句备用译文。" }] }] };
+        }
+        assert.fail("Unexpected fallback service");
+      }) as typeof original;
+      const translated = await translateTextRouted("This is a fallback sentence.", 0, "google", undefined, true);
+      assert.equal(translated.text, "这是一句备用译文。");
+      assert.deepEqual(hosts, ["translate.google.com", "edge.microsoft.com"]);
+    } finally {
+      Zotero.HTTP.request = original;
+    }
+  });
+
+  it("recovers a scientific value on Translate for Zotero before calling backup services", async function () {
+    this.timeout(10000);
+    const originalPlugin = (Zotero as any).PDFTranslate;
+    const originalRequest = Zotero.HTTP.request;
+    const calls: string[] = [];
+    try {
+      let fallbackRequests = 0;
+      Zotero.HTTP.request = (async () => {
+        fallbackRequests++;
+        return { status: 200, response: [{ translations: [{ text: "备用测试译文。" }] }] };
+      }) as unknown as typeof originalRequest;
+      (Zotero as any).PDFTranslate = { api: { translate: async (text: string) => {
+        calls.push(text);
+        return { status: "success", service: "google", result: text.includes("BRSCI")
+          ? "两组的结果不同（[[ BRSCI_0000 ]]）。" : "两组的结果不同。" };
+      } } };
+      const response = await translateTextRouted("The groups differ (p = 0.004).", 0, "pdftranslate");
+      assert.include(response.text, "p = 0.004");
+      assert.lengthOf(calls, 2);
+      assert.equal(fallbackRequests, 0);
+    } finally {
+      (Zotero as any).PDFTranslate = originalPlugin;
+      Zotero.HTTP.request = originalRequest;
+    }
+  });
+
+  it("treats DeepL's response-text update banner as a service error", async function () {
+    const original = Zotero.HTTP.request;
+    try {
+      Zotero.HTTP.request = (async () => ({
+        status: 200,
+        response: { result: { texts: [{ text: "您正在使用旧版本的 DeepL。 如需继续使用该应用程序，请更新至最新版本。" }] } },
+      })) as unknown as typeof original;
+      let failure: unknown;
+      try { await translateNativeParagraph("A regular English sentence.", "deeplx"); }
+      catch (error) { failure = error; }
+      assert.equal((failure as Error)?.message, "翻译服务要求更新客户端。");
+    } finally {
+      Zotero.HTTP.request = original;
     }
   });
 

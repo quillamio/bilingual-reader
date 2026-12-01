@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { scientificSpans, isScientificPreserveOnly, translationQuality, validScientificTranslation, protectScientificText, splitScientificText, translateScientificRequest } from "../src/scientificText.ts";
+import { normalizeTranslationSource, scientificSpans, isScientificPreserveOnly, translationQuality, validScientificTranslation, protectScientificText, splitScientificText, translateScientificRequest } from "../src/scientificText.ts";
 
 test("recognized identifiers and statistics are preserved locally", () => {
   for (const s of ["FBN1 NOTCH2NLC C5b-9 NSAD 6MWT", "HR = 3.28 (95% CI, 1.70–6.35; P = 0.002)", "4 μM", "y = mx + b", "FBN1 c.123A>G [1–3]", "HLA-B*57:01", "rs12345", "mRNA", "-2.0", "[1, 2, 3]"]) {
@@ -105,4 +105,39 @@ test("protected retry cannot exceed character limit or survive cancellation", as
   assert.equal(calls,1);
   await assert.rejects(translateScientificRequest("FBN1 increased.",request,100,()=>true),/取消/);
   assert.equal(calls,1);
+});
+
+test("supplementary figure ranges accept an equivalent dash and preserve the endpoints", () => {
+  const sentence = "See supplementary Figures S3–12 for additional results.";
+  assert.equal(translationQuality(sentence, "其他结果见补充图 S3-12。"), "valid");
+  assert.equal(translationQuality(sentence, "其他结果见补充图 S3-13。"), "missing-scientific-token");
+  assert.ok(scientificSpans(sentence).some(span => span.text === "S3–12"));
+});
+
+test("PDF citations that touch prose retain both ends and ligatures are repaired for translation", async () => {
+  const source = "SMCHD1 expression was found in humans9–12. Studying maternal smchd1 in zebraﬁsh is dif`fi`cult.";
+  const target = "在人类［9-12］中发现了 SMCHD1 的表达。在斑马鱼中研究母源 smchd1 有一定难度。";
+  assert.deepEqual(scientificSpans(source).map(token => token.text), ["SMCHD1", "9–12", "smchd1"]);
+  assert.equal(normalizeTranslationSource(source),
+    "SMCHD1 expression was found in humans 9–12. Studying maternal smchd1 in zebrafish is difficult.");
+  assert.equal(normalizeTranslationSource("smchd1–3"), "smchd1–3");
+  assert.equal(normalizeTranslationSource("The value was 1.4 × 10⁻⁴."), "The value was 1.4 × 10⁻⁴.");
+  assert.equal(translationQuality(source, target), "valid");
+  assert.equal(translationQuality(source, target.replace("9-12", "10-12")), "missing-scientific-token");
+  assert.equal(translationQuality(source, target.replace("［9-12］", "12")), "missing-scientific-token");
+  assert.equal(translationQuality(source, target.replace("smchd1", "SMCHD1")), "missing-scientific-token");
+  const result = await translateScientificRequest(source, async (payload, accept) => {
+    assert.match(payload, /humans 9–12.*zebrafish is difficult/u);
+    return { text: accept(target), engineTag: "test" };
+  }, 500);
+  assert.equal(result.text, target);
+});
+
+test("a DeepL version prompt cannot be accepted or restored from the translation cache", () => {
+  assert.equal(translationQuality("A normal paragraph without numbers.",
+    "您正在使用旧版本的 DeepL。 如需继续使用该应用程序，请更新至最新版本。"), "service-error");
+  assert.equal(translationQuality("A normal paragraph without numbers.",
+    "You are using an outdated version of DeepL. Please update your app."), "service-error");
+  assert.equal(translationQuality("The report discusses older versions of DeepL.",
+    "这份报告讨论了 DeepL 的旧版本。"), "valid");
 });

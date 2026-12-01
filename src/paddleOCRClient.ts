@@ -1,8 +1,26 @@
 import type { ParseControl, ParseRequest } from "./externalPDFClient.ts";
+import type { PDFExportProgress } from "./pdfExportTask.ts";
 
 const JOBS_URL = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs";
 export const PADDLE_RESULT_LIMIT = 24 * 1024 * 1024;
 export const PADDLE_MODELS = ["PaddleOCR-VL-1.6", "PaddleOCR-VL-1.5", "PaddleOCR-VL", "PP-StructureV3"] as const;
+
+export async function checkPaddleConnection(
+  key: string, probeID: string,
+  query: (url: string, headers: Record<string, string>) => Promise<{ status: number; response: unknown }>,
+): Promise<void> {
+  if (!key || /\s/u.test(key)) throw new Error("请填写 PaddleOCR Access Token。");
+  if (!/^[0-9a-f-]{36}$/iu.test(probeID)) throw new Error("PaddleOCR 测试编号无效。");
+  const { status, response } = await query(JOBS_URL + "/" + probeID, {
+    Authorization: "Bearer " + key, Accept: "application/json",
+  });
+  // The read-only probe uses a random, nonexistent task. Only the service's
+  // specific authenticated job-not-found code confirms access.
+  if (status === 404 && Number((response as { code?: unknown } | null)?.code) === 11001) return;
+  if (status === 401 || status === 403) throw new Error("PaddleOCR 未接受此令牌，请核对后重试。");
+  if (status !== 200 && status !== 404) throw new Error(`PaddleOCR 服务返回 HTTP ${status}。`);
+  throw new Error("PaddleOCR 已响应，暂时无法确认令牌是否有效。");
+}
 
 export interface PaddlePage {
   markdown: string;
@@ -73,12 +91,13 @@ export function parsePaddleJSONL(value: unknown, pageCount: number): PaddlePage[
 
 export async function parsePaddleOCR(
   request: PaddleRequest, bytes: Uint8Array, key: string, model: string,
-  pageCount: number, control: ParseControl,
+  pageCount: number, control: ParseControl & { progress?: PDFExportProgress },
 ): Promise<PaddlePage[]> {
   if (!key || !PADDLE_MODELS.some(value => value === model)) throw new Error("PaddleOCR 令牌或文档解析模型无效。");
   const boundary = "BRPaddle" + Date.now().toString(36) + Math.random().toString(36).slice(2);
   const auth = { Authorization: "Bearer " + key };
   control.check();
+  control.progress?.("正在上传原始 PDF…");
   const start = data(await request("POST", JOBS_URL,
     { ...auth, "Content-Type": "multipart/form-data; boundary=" + boundary }, form(bytes, model, boundary)));
   const id = start.jobId;
@@ -86,12 +105,16 @@ export async function parsePaddleOCR(
     throw new Error("PaddleOCR 返回无效任务 ID。");
   }
   const deadline = Date.now() + 10 * 60 * 1000;
-  let delay = 3000;
+  let delay = 1500;
+  let lastStatus: string | undefined;
+  let lastPage: number | undefined;
+  let lastTotal: number | undefined;
   for (let poll = 0; poll < (control.maxPolls ?? 90) && Date.now() < deadline; poll++) {
     control.check();
     const status = data(await request("GET", JOBS_URL + "/" + id, auth));
     control.check();
     if (status.state === "done") {
+      control.progress?.("正在下载 OCR 结果…");
       const result = await request("GET", storageURL(status.resultUrl?.jsonUrl), {}, undefined, "text");
       control.check();
       return parsePaddleJSONL(result, pageCount);
@@ -103,8 +126,21 @@ export async function parsePaddleOCR(
       throw new Error("PaddleOCR 解析任务失败" + detail + "。请查看服务历史。");
     }
     if (!["pending", "running"].includes(status.state)) throw new Error("PaddleOCR 返回未知任务状态。");
+    const total = status.extractProgress?.totalPages;
+    const done = status.extractProgress?.extractedPages;
+    const hasCount = status.state === "running" && Number.isSafeInteger(total) && total > 0 &&
+      Number.isSafeInteger(done) && done >= 0 && done <= total;
+    const page = hasCount ? done as number : undefined;
+    const pages = hasCount ? total as number : undefined;
+    if (lastStatus !== status.state || lastPage !== page || lastTotal !== pages) {
+      control.progress?.(status.state === "pending" ? "云端排队…" : "云端 OCR 解析", page, pages);
+      lastStatus = status.state;
+      lastPage = page;
+      lastTotal = pages;
+      delay = 1500;
+    }
     await control.wait(Math.max(0, Math.min(delay, deadline - Date.now())));
-    delay = Math.min(15000, Math.round(delay * 1.5));
+    delay = Math.min(8000, Math.round(delay * 1.5));
   }
   throw new Error("PaddleOCR 等待超时，任务可能仍在运行，请查看服务历史。");
 }

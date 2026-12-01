@@ -9,7 +9,7 @@ const layouts = new WeakMap<Document, LayoutObserver>();
 const activeLayouts = new Set<LayoutObserver>();
 
 /** Keep Zotero's native annotation ranges/geometry in sync with inserted text. */
-export function observeReadingLayout(view: any, doc: Document, reader?: any): void {
+export function observeReadingLayout(view: any, doc: Document, reader?: any, reconcile?: () => void): void {
   if (layouts.has(doc)) return;
   const root = doc.querySelector("#sdt-content");
   const win = doc.defaultView;
@@ -18,10 +18,12 @@ export function observeReadingLayout(view: any, doc: Document, reader?: any): vo
   const disposeFigures = reader ? observeReadingFigures(reader, view, root, win) : undefined;
   let disposed = false;
   let frame: number | undefined;
-  const refresh = () => {
+  let needsReconcile = false;
+  const refresh = (updateTranslations = false) => {
     if (disposed) return;
     try {
       if (view?._destroyed || !root.isConnected) return;
+      if (updateTranslations) reconcile?.();
       // This is the same path Zotero uses after a reading-mode resize. It
       // invalidates both annotation range and page-rectangle caches, then
       // synchronously redraws highlights and repositions their popups.
@@ -38,7 +40,9 @@ export function observeReadingLayout(view: any, doc: Document, reader?: any): vo
     if (disposed || frame !== undefined) return;
     frame = win.requestAnimationFrame(() => {
       frame = undefined;
-      refresh();
+      const updateTranslations = needsReconcile;
+      needsReconcile = false;
+      refresh(updateTranslations);
     });
   };
 
@@ -47,7 +51,19 @@ export function observeReadingLayout(view: any, doc: Document, reader?: any): vo
   // Use a privileged DOM constructor. The SDT window is an unwrapped content
   // window; its WebIDL option conversion cannot read a plugin-owned dictionary.
   const observerWindow = Zotero.getMainWindow() as any;
-  const mutations = new observerWindow.MutationObserver(schedule) as MutationObserver;
+  const mutations = new observerWindow.MutationObserver((records: MutationRecord[]) => {
+    if (reconcile && !needsReconcile) {
+      needsReconcile = records.some(record => Array.from(record.addedNodes).some(node => {
+        const element = node as Element;
+        return element.matches?.("[data-ref-path]") || element.querySelector?.("[data-ref-path]");
+      }) || Array.from(record.removedNodes).some(node => {
+        const element = node as Element;
+        const selector = "[data-ref-path], .bilingual-reader-translation";
+        return element.matches?.(selector) || element.querySelector?.(selector);
+      }));
+    }
+    schedule();
+  }) as MutationObserver;
   mutations.observe(root, {
     subtree: true,
     childList: true,

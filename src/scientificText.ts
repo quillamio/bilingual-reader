@@ -1,22 +1,43 @@
 /** Conservative scientific-token preservation for English-to-Chinese translation. */
 export type ScientificSpan = { start: number; end: number; text: string };
-const TERMS = "FBN1|NOTCH2NLC|SMCHD1|DNMT3B|DUX4|DYSF|TP53|BRCA1|BRCA2|APOE|EGFR|KRAS|BRAF|PTEN|ACTB|GAPDH|SFTPC|AGER|CHRNA7|IL-6|TNF-α|NF-κB|C5b-9|mTOR|p53|iPSC|iPSCs|sgRNA|mRNA|miRNA|RNA|DNA|cDNA|PCR|qPCR|RT-PCR|CRISPR|Cas9|AAV9|NSAD|6MWT|10MRT|MMT|MRI|CT|ROC|AUC|HR|aHR|OR|RR|CI|SD|IQR|BMI|LDL-C|HDL-C|HbA1c|CRP|hs-CRP|eGFR|XunZi|FSHD|NIID|DMD|COPD|CVD|MFS|NIID-iPSC|ECU|ELISA|CHARLS|RCII|CoxPH|TGF-β|IFN-γ|IL-1β|CD4|CD8|CD20|ATP|NADH|IgG|IgM|IgA|SNP|GWAS|RNA-seq|CHK2|Chk2|IRAK4|Irak4|NSCLC|MACE|MI|PD|remnant-C|HRs|aHRs";
+const TERMS = "FBN1|NOTCH2NLC|SMCHD1|Smchd1|smchd1|LRIF1|Lrif1|lrif1|HOX|Hox|hox|DNMT3B|DUX4|DYSF|TP53|BRCA1|BRCA2|APOE|EGFR|KRAS|BRAF|PTEN|ACTB|GAPDH|SFTPC|AGER|CHRNA7|IL-6|TNF-α|NF-κB|C5b-9|mTOR|p53|iPSC|iPSCs|sgRNA|mRNA|miRNA|RNA|DNA|cDNA|PCR|qPCR|RT-PCR|CRISPR|Cas9|AAV9|NSAD|6MWT|10MRT|MMT|MRI|CT|ROC|AUC|HR|aHR|OR|RR|CI|SD|IQR|BMI|LDL-C|HDL-C|HbA1c|CRP|hs-CRP|eGFR|XunZi|FSHD|NIID|DMD|COPD|CVD|MFS|NIID-iPSC|ECU|ELISA|CHARLS|RCII|CoxPH|TGF-β|IFN-γ|IL-1β|CD4|CD8|CD20|ATP|NADH|IgG|IgM|IgA|SNP|GWAS|RNA-seq|CHK2|Chk2|IRAK4|Irak4|NSCLC|MACE|MI|PD|remnant-C|HRs|aHRs";
 const NUMBER = "[+−-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?(?:[eE][+−-]?\\d+)?|[+−-]?\\.\\d+";
 const UNIT = "(?:%|‰|°C|°F|mmHg|mg/dL|g/dL|mmol/L|μmol/L|µmol/L|ng/mL|pg/mL|mg/kg|mL/min|kg/m²|kg/m2|mg|μg|µg|ng|pg|kg|mL|μL|µL|mm|cm|μm|µm|nm|km|ms|Hz|kDa|bp|kb|Mb|mM|μM|µM|nM|pM|s|m|h|L|g)";
 const EDGE_LEFT = "(?<![A-Za-z0-9_])";
 const EDGE_RIGHT = "(?![A-Za-z0-9_])";
+// PDF extractors can flatten superscript citations into a preceding word.
+const ATTACHED_REFERENCE_RANGE = /(?<=[a-z]{2})[1-9]\d{0,2}\s*[-–−]\s*[1-9]\d{0,2}(?=$|[\s.,;:!?)}\]])/gu;
+const BRACKETED_REFERENCE_RANGE = /^(?:\[([1-9]\d{0,2}-[1-9]\d{0,2})\]|［([1-9]\d{0,2}-[1-9]\d{0,2})］)$/u;
+
+export function normalizeTranslationSource(text: string): string {
+  const clean = text.replace(/[\uFB00-\uFB06]/gu, ligature => ligature.normalize("NFKC"))
+    .replace(/(?<=[A-Za-z])`(ff|fi|fl|ffi|ffl|st)`(?=[A-Za-z])/gu, "$1")
+    .replace(/\u00AD/gu, "");
+  // Leave the original attachment and cache key alone. Separate only a range
+  // recognized as a token, so an identifier ending in a digit stays intact.
+  let tokens: ScientificSpan[] | undefined;
+  return clean.replace(ATTACHED_REFERENCE_RANGE, (range, offset: number) => {
+    tokens ??= scientificSpans(clean);
+    return tokens.some(token => token.start === offset && token.text === range) ? " " + range : range;
+  });
+}
+
 const PATTERNS = [
   /\\\([^\n]{1,300}?\\\)|\\\[[^\n]{1,300}?\\\]|\$(?=[^$\n]{1,200}\$)(?=[^$\n]*[=^_\\])[^$\n]+\$/gu,
   /https?:\/\/[^\s<>[\]{}"“”]+/gu,
   /\b10\.\d{4,9}\/[A-Za-z0-9._;()/:-]+/gu,
   /\[(?:\s*\d+(?:\s*[-–−]\s*\d+)?\s*[,;，]?)+\]/gu,
+  /［(?:\s*\d+(?:\s*[-–−]\s*\d+)?\s*[,;，]?)+］/gu,
   /\([A-Z][A-Za-z'-]+(?:\s+et\s+al\.|\s*&\s*[A-Z][A-Za-z'-]+),?\s+\d{4}[a-z]?\)/gu,
   /(?<![A-Za-z0-9_])(?:[cgnmpr]\.\d+(?:[+−-]\d+)?[ACGT]>[ACGT]|p\.[A-Z][a-z]{2}\d+[A-Z][a-z]{2}|rs\d+|HLA-[A-Z]+\*\d+(?::\d+)+)(?![A-Za-z0-9_])/gu,
   new RegExp(EDGE_LEFT + "(?:(?:[PpNn]|HR|aHR|OR|RR|[rR]²|[rR]2|[rR]|[α-ωΑ-Ω])\\s*(?:<=|>=|[=<>≤≥≈])\\s*(?:" + NUMBER + "))" + EDGE_RIGHT, "gu"),
   // Comparators before bare numbers; preserve the direction of clinical thresholds.
   new RegExp("(?:<=|>=|[<>≤≥＝＜＞])\\s*(?:" + NUMBER + ")(?:\\s?" + UNIT + ")?" + EDGE_RIGHT, "gu"),
   new RegExp(EDGE_LEFT + "(?:" + TERMS + ")" + EDGE_RIGHT, "gu"),
+  // Keep supplementary figure labels such as S3–12 as a single reference.
+  /(?<![A-Za-z0-9_])S\d+[A-Z]?(?:\s*[-–−]\s*S?\d+[A-Z]?)?(?![A-Za-z0-9_])/gu,
   /(?<![A-Za-z0-9_])[A-Z][A-Z0-9-]{1,11}\d[A-Z0-9-]*(?![A-Za-z0-9_])/gu,
+  ATTACHED_REFERENCE_RANGE,
   new RegExp(EDGE_LEFT + "(?:" + NUMBER + ")(?:\\s*[-–−]\\s*(?:" + NUMBER + "))?(?:\\s?" + UNIT + ")?(?![A-Za-z0-9_]|\\.\\d)", "gu"),
   /[α-ωΑ-Ω]+(?:[-–][A-Za-z0-9]+)?/gu,
 ];
@@ -52,22 +73,30 @@ export function isScientificPreserveOnly(text: string): boolean {
   // Do not classify normal headings, drug names or prose as protected identifiers.
   return !/\p{L}/u.test(residual) && (/\d|[α-ωΑ-Ω]|[=+−×÷∑∫√]/u.test(value) || scientificSpans(value).length > 0);
 }
-function comparable(text: string): string { return text.normalize("NFC").replace(/\s+/gu, "").replace(/−/gu, "-").replace(/(?<=\d)–(?=[+-]?\d)/gu, "-").replace(/[＜]/gu, "<").replace(/[＞]/gu, ">").replace(/[≤]/gu, "<=").replace(/[≥]/gu, ">=").replace(/µ/gu, "μ"); }
+function comparable(text: string): string { return text.normalize("NFC").replace(/\s+/gu, "").replace(/−/gu, "-").replace(/(?<=\d)–(?=[+-]?\d)/gu, "-").replace(/[＜]/gu, "<").replace(/[＞]/gu, ">").replace(/[≤]/gu, "<=").replace(/[≥]/gu, ">=").replace(/µ/gu, "μ").replace(/(?<=[^0-9.]|^)\.(?=\d)/gu, "0."); }
+export function isDeepLVersionNotice(text: unknown): boolean {
+  return typeof text === "string" && /^(?:(?:您|你)(?:正在|正)?(?:使用|运行|運行)(?:的)?(?:是)?(?:过时|過時|较旧|較舊|旧|舊)(?:的)?版本(?:的)?\s*DeepL\b|You(?: are|'re) (?:using|running) an? (?:old|older|outdated) version of DeepL\b)/iu.test(text.trim());
+}
 export type TranslationQuality = "valid" | "preserved" | "service-error" | "untranslated" | "missing-scientific-token" | "unresolved-marker";
 export function translationQuality(source: string, result: string): TranslationQuality {
   const value = result.trim();
-  if (!value || /^(?:\[请求错误\]|HTTP\s+[45]\d\d\b|此翻译服务不可用|翻译失败[：:]|(?:request|service|parse) error\s*:)/iu.test(value) || /HTTP\s+(?:GET|POST)[^\n]*failed with status code/iu.test(value)) return "service-error";
+  if (isDeepLVersionNotice(value) || !value || /^(?:\[请求错误\]|HTTP\s+[45]\d\d\b|此翻译服务不可用|翻译失败[：:]|(?:request|service|parse) error\s*:)/iu.test(value) || /HTTP\s+(?:GET|POST)[^\n]*failed with status code/iu.test(value)) return "service-error";
   if (/\[\[\s*BRSCI\d*[_\s-]/iu.test(value)) return "unresolved-marker";
   if (isScientificPreserveOnly(source) && comparable(source) === comparable(value)) return "preserved";
   const sourceWords = withoutSpans(source).match(/[A-Za-z]{2,}/gu) || [];
   if (sourceWords.length && (!/\p{Script=Han}/u.test(value) || comparable(source) === comparable(value))) return "untranslated";
+  const tokenKey = (text: string) => {
+    const key = comparable(text);
+    const range = BRACKETED_REFERENCE_RANGE.exec(key);
+    return range ? range[1] || range[2] : key;
+  };
   const counts = new Map<string, number>();
   for (const span of scientificSpans(source)) {
-    const key = comparable(span.text);
+    const key = tokenKey(span.text);
     counts.set(key, (counts.get(key) || 0) + 1);
   }
   for (const span of scientificSpans(value)) {
-    const key = comparable(span.text);
+    const key = tokenKey(span.text);
     if (counts.has(key)) counts.set(key, counts.get(key)! - 1);
   }
   if ([...counts.values()].some(count => count > 0)) return "missing-scientific-token";
@@ -85,18 +114,25 @@ export function validScientificTranslation(source: string, result: string): bool
 export function protectScientificText(source: string): { text: string; restore: (value: string) => string | undefined } {
   const spans = scientificSpans(source);
   let prefix = "BRSCI";
-  while (source.includes(prefix)) prefix += "0";
+  while (source.toUpperCase().includes(prefix)) prefix += "0";
   const markers = spans.map((span, i) => ({ ...span, marker: `[[${prefix}_${String(i).padStart(4, "0")}]]` }));
   let text = "", cursor = 0;
   for (const span of markers) { text += source.slice(cursor, span.start) + span.marker; cursor = span.end; }
   text += source.slice(cursor);
   return { text, restore(value: string) {
-    let output = value;
-    for (const span of markers) {
-      if (output.split(span.marker).length !== 2) return undefined;
-      output = output.replace(span.marker, () => span.text);
-    }
-    return output.includes(`[[${prefix}_`) ? undefined : output;
+    const markerPattern = new RegExp(`\\[\\[\\s*${prefix}[_\\s-]*(\\d{4})\\s*\\]\\]`, "giu");
+    const seen = new Set<number>();
+    let invalid = false;
+    const output = value.replace(markerPattern, (_match, digits) => {
+      const index = Number(digits);
+      if (index >= markers.length || seen.has(index)) {
+        invalid = true;
+        return "";
+      }
+      seen.add(index);
+      return markers[index].text;
+    });
+    return invalid || seen.size !== markers.length ? undefined : output;
   } };
 }
 /** Split only outside protected spans; never insert spaces inside decimals, identifiers or citations. */
@@ -138,6 +174,7 @@ export async function translateScientificRequest(
   source: string, request: ScientificRequest, maxChars: number, isCancelled?: () => boolean,
 ): Promise<ScientificResponse> {
   if (isCancelled?.()) throw new Error("翻译任务已取消。");
+  source = normalizeTranslationSource(source);
   if (isScientificPreserveOnly(source)) return { text: source.trim(), engineTag: "scientific:preserved" };
   let needsRecovery = false;
   try {

@@ -23,11 +23,12 @@
   margin-block-start: 4px;
 }
 
-.bilingualreader-preferences-section div[id^="bilingualreader-cloud-"] {
-  margin-block-start: 4px;
+#bilingualreader-native-section hbox {
+  column-gap: 6px;
 }
 
-.bilingualreader-preferences-section div[id^="bilingualreader-cloud-"] > input {
-  margin-block: 2px;
-  padding-block: 2px;
+#bilingualreader-native-section [role="status"] {
+  max-width: 260px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

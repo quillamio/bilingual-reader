@@ -1,9 +1,7 @@
 import { recordDiagnostic } from "./taskDiagnostics";
+import { PDFExportQueue } from "./pdfExportQueue";
 import { configureBilingualPDFPrintSettings, hasCompletePDFMarkers, normalizeExportContent, sanitizeExportFileBaseName, withPDFPrintDeadline } from "./pdfExportUtils";
 import { freezePDFExportImages, preparePDFExportFigures } from "./pdfExportAssets";
-import { getPDFExportLayout, getTranslateAllPages, getPDFExportProvider } from "./settings";
-import { getNativePDFBackend } from "./pdfNativeDocling";
-import type { PositionedPDFPage } from "./pdfInPlaceLayout";
 import { PDF_DEADLINES, PDFOperationTimeoutError, withPDFOperationDeadline, writeTemporaryWithDeadline, waitForPDFExport } from "./pdfOperationDeadline";
 import { PDFExportTask, PDFExportCancelledError } from "./pdfExportTask";
 
@@ -11,6 +9,8 @@ const TRANSLATION_CLASS = "bilingual-reader-translation";
 const EXPORT_BUTTON_CLASS = "bilingual-reader-export-button";
 const PRINTER_EMOJI = "🖨️";
 const exportTasks = new WeakMap<object, PDFExportTask>();
+const paddleDocuments = new Set<number>();
+const paddleExports = new PDFExportQueue();
 
 function getInternalReader(reader: any): any {
   return reader?._internalReader || reader;
@@ -49,9 +49,16 @@ function showMessage(reader: any, message: string): void {
   Zotero.logError(new Error(message));
 }
 
-function confirmMessage(reader: any, message: string): boolean {
-  const win = getDialogWindow(reader);
-  return typeof win?.confirm === "function" && Boolean(win.confirm(message));
+export function showPDFExportComplete(...descriptions: string[]): void {
+  try {
+    const progress = new Zotero.ProgressWindow();
+    progress.changeHeadline("双语 PDF 已保存");
+    for (const text of descriptions) progress.addDescription(text);
+    progress.show();
+    progress.startCloseTimer(5000);
+  } catch (error) {
+    Zotero.logError(error as Error);
+  }
 }
 
 function applyEmojiButtonStyle(button: HTMLButtonElement): void {
@@ -103,7 +110,8 @@ function getTranslationStats(doc: Document): { done: number; unfinished: number 
     if (block.dataset.state === "done" && (block.textContent || "").trim()) done += 1;
     else unfinished += 1;
   }
-  return { done, unfinished };
+  const total = Number((doc.documentElement as HTMLElement)?.dataset.bilingualReaderTranslationTotal) || 0;
+  return { done, unfinished: Math.max(unfinished, total - done) };
 }
 
 export function buildExportHTML(
@@ -232,6 +240,10 @@ export function buildExportHTML(
   figure, table, pre {
     break-inside: auto !important;
     page-break-inside: auto !important;
+  }
+  figure[data-bilingual-graphical-abstract="true"] {
+    break-inside: avoid-page !important;
+    page-break-inside: avoid !important;
   }
   tr { break-inside: avoid-page; page-break-inside: avoid; }
   pre { white-space: pre-wrap !important; overflow-wrap: anywhere !important; }
@@ -363,7 +375,6 @@ export async function importExportedPDF(tempFile: any, sourceAttachment: any, su
   });
   attachment.setField("title", `${parentTitle || "文献"} - ${suffix}`);
   await attachment.saveTx();
-  recordDiagnostic(getPDFExportProvider(),"export","success");
   return attachment;
 }
 
@@ -454,154 +465,71 @@ export async function printHTMLToPDF(
   }
 }
 
-function blockIsHeading(source: Element | null): boolean {
-  const text = source?.textContent?.trim();
-  if (!source || !text || text.length > 145 || /[.!?]$/u.test(text)) return false;
-  const bold = Array.from(source.querySelectorAll("b,strong")) as Element[];
-  return bold.some(element => element.textContent?.trim() === text);
+const pdfExportOptions = [
+  { choice: "stacked", label: "上下对照 · Zotero 阅读模式" },
+  { choice: "belindoc", label: "左右对照 · BelinDoc" },
+  { choice: "paddleocr", label: "左右对照 · PaddleOCR" },
+  { choice: "pdf2zh", label: "左右对照 · PDF2zh（本机）" },
+] as const;
+
+export type PDFExportChoice = typeof pdfExportOptions[number]["choice"];
+
+function choosePDFExport(reader: any): PDFExportChoice | undefined {
+  const win = getDialogWindow(reader);
+  const selected: { value?: number } = {};
+  const accepted = Services.prompt.select(win?.top || win, "导出双语 PDF",
+    "选择后直接导出。云端服务会上传完整原始 PDF，并可能使用账户额度。PDF2zh 使用本机服务，翻译引擎依照它的配置。", pdfExportOptions.map(option => option.label), selected);
+  return accepted ? pdfExportOptions[selected.value ?? -1]?.choice : undefined;
 }
 
-function getSDTAnchors(structure: any, path: string): number[][] {
-  if (!/^\d+(?:\.\d+)*$/u.test(path)) return [];
-  let block = structure;
-  for (const part of path.split(".")) block = block?.content?.[Number(part)];
-  return (Array.from(block?.anchor?.pageRects || []) as number[][])
-    .filter(anchor => anchor.length === 5 && anchor.every(Number.isFinite));
-}
-
-/** Read already-translated SDT paragraphs only when their physical page mapping is available. */
-function getReadingTranslationPages(reader: any, doc: Document): PositionedPDFPage[] | null {
-  let structure: any;
-  try {
-    const view = getActiveSDTView(reader);
-    structure = view?.getData?.()?.structure || view?._structure;
-  } catch (_) {
-    return null;
-  }
-  const pageCount = structure?.catalog?.pages?.length;
-  if (!Number.isSafeInteger(pageCount) || pageCount < 1) return null;
-  const pages = Array.from({ length: pageCount }, (_, pageIndex): PositionedPDFPage => ({
-    pageIndex, paragraphs: [],
-  }));
-  if (!getTranslateAllPages()) {
-    for (const element of doc.querySelectorAll<HTMLElement>("#sdt-content .sdt-reference[data-ref-path]")) {
-      for (const [pageIndex, left, bottom, right, top] of getSDTAnchors(structure, element.dataset.refPath || "")) {
-        const page = pages[pageIndex];
-        if (page) (page.excludedRects ||= []).push({ left, bottom, right, top });
-      }
-    }
-  }
-  for (const target of doc.querySelectorAll<HTMLElement>(`#sdt-content .${TRANSLATION_CLASS}[data-state="done"]`)) {
-    const text = target.textContent?.trim();
-    if (!text) continue;
-    const source = target.previousElementSibling;
-    const heading = source?.matches("h1,h2,h3,h4,h5,h6") || blockIsHeading(source);
-    const anchors = getSDTAnchors(structure, target.dataset.sourceRefPath || "");
-    const page = pages[Number(target.dataset.sourcePage) - 1] || pages[anchors[0]?.[0]];
-    if (!page) continue;
-    // A translation spanning pages cannot be split reliably by character count.
-    const rects = anchors.every(anchor => anchor[0] === page.pageIndex)
-      ? anchors.map(([, left, bottom, right, top]) => ({ left, bottom, right, top }))
-      : [];
-    page.paragraphs.push({ text, sourceText: source?.textContent?.trim(), heading, rects });
-  }
-  return pages;
-}
-
-export async function exportBilingualPDF(reader: any, button: HTMLButtonElement | null = null, task?: PDFExportTask): Promise<void> {
+export async function exportBilingualPDF(
+  reader: any, choice: PDFExportChoice = "stacked", button: HTMLButtonElement | null = null, task?: PDFExportTask,
+): Promise<void> {
   task?.throwIfCancelled();
-  const layout = getPDFExportLayout();
-  const provider = layout === "side-by-side" ? getPDFExportProvider() : "local";
-  if (provider === "localpdf") {
-    const { exportLocalPDF } = await import("./localPDFExport");
-    await exportLocalPDF(reader, button, task);
+  const itemID = Number(reader?.itemID || 0);
+  const sourceAttachment = itemID ? Zotero.Items.get(itemID) : null;
+  const parentItemID = sourceAttachment?.parentItemID;
+  const parentItem = parentItemID ? Zotero.Items.get(parentItemID) : null;
+  if (!sourceAttachment || !parentItem) {
+    showMessage(reader, "请为当前 PDF 创建 Zotero 文献主条目后再导出。");
     return;
   }
-  if (provider === "belindoc") {
+  if (choice === "belindoc") {
     const { exportBelinDoc } = await import("./belinDocExport");
-    await exportBelinDoc(reader, button, task, "side-by-side");
+    await exportBelinDoc(reader, button, "side-by-side", task);
     return;
   }
-  if (provider === "paddleocr") {
-    const { exportNativePDFBilingual } = await import("./pdfNativeExport");
-    await exportNativePDFBilingual(reader, button, undefined, layout, task, "paddleocr");
+  if (choice === "paddleocr") {
+    if (paddleDocuments.has(itemID)) throw new Error("这篇文献已有 PaddleOCR 导出任务。");
+    paddleDocuments.add(itemID);
+    try {
+      await paddleExports.run(2, task, () => task?.reportProgress("正在等待 PaddleOCR 导出位置…"), async () => {
+        const { exportNativePDFBilingual } = await import("./pdfNativeExport");
+        await exportNativePDFBilingual(reader, button, undefined, "side-by-side", task, "paddleocr");
+      });
+    } finally {
+      paddleDocuments.delete(itemID);
+    }
     return;
   }
-  const { hasMinerUReadingFallback, getMinerUReadingResult } = await import("./pdfNativeReadingPanel");
-  task?.throwIfCancelled();
-  const fallback = getMinerUReadingResult(reader);
-  if (hasMinerUReadingFallback(reader) && !fallback) {
-    showMessage(reader, "MinerU 双语阅读尚无可导出的译文。请等到翻译完成。");
-    return;
-  }
-  const doc = getSDTDocument(reader);
-  const pages = layout === "side-by-side" && doc && getNativePDFBackend() === "pdfjs"
-    ? getReadingTranslationPages(reader, doc) : null;
-  if (fallback || (layout === "side-by-side" && !pages)) {
-    const { exportNativePDFBilingual } = await import("./pdfNativeExport");
-    await exportNativePDFBilingual(reader, button, fallback, layout, task);
+  if (choice === "pdf2zh") {
+    const { exportLocalPDF } = await import("./localPDFExport");
+    await exportLocalPDF(sourceAttachment, task);
     return;
   }
 
+  const doc = getSDTDocument(reader);
   if (!doc?.querySelector("#sdt-content")) {
     showMessage(reader, "请先在 Zotero 阅读模式中开启中英对照，再导出 PDF。");
     return;
   }
 
   const { done, unfinished } = getTranslationStats(doc);
-  if (!pages && !done) {
+  if (!done) {
     showMessage(reader, "当前没有已成功完成的译文，暂时无法导出中英对照 PDF。");
     return;
   }
-
-  if (
-    !pages && unfinished > 0 &&
-    !confirmMessage(
-      reader,
-      `当前已有 ${done} 段译文完成，仍有 ${unfinished} 段未成功完成。\n\n是否只导出已经成功的中英对照内容？`,
-    )
-  ) {
-    return;
-  }
-
-  if (
-    !confirmMessage(
-      reader,
-      (pages ? "左侧保留原始 PDF，右侧在原文位置排入译文，并用当前引擎补译漏段。无法原位放入的译文会加在续页。"
-        : "将生成一个新的上下对照 PDF。") + "\n导出后将作为附件加入这篇文献。\n\n继续导出？",
-    )
-  ) {
-    return;
-  }
-
-  const itemID = Number(reader?.itemID || 0);
-  const sourceAttachment = itemID ? Zotero.Items.get(itemID) : null;
-  if (!sourceAttachment) {
-    showMessage(reader, "无法取得当前 PDF 的 Zotero 附件条目。");
-    return;
-  }
-
-  const parentItemID = Number((sourceAttachment as any).parentItemID || 0);
-  const parentItem = parentItemID ? Zotero.Items.get(parentItemID) : null;
-  const parentTitle = String(
-    parentItem?.getField?.("title") || sourceAttachment.getField?.("title") || "文献",
-  );
-  if (pages) {
-    try {
-      const { supplementReadingPDFPages, saveSideBySidePDF } = await import("./pdfNativeExport");
-      const result = await supplementReadingPDFPages(reader, sourceAttachment, pages, button, task);
-      if (result.missing && !confirmMessage(reader, result.missing + "\n\n是否生成明确标记为「部分译文」的 PDF？")) return;
-      const note = await saveSideBySidePDF(reader, sourceAttachment, result.pages, button, task, Boolean(result.missing));
-      showMessage(reader, (result.missing ? "已导出部分译文。" : "左右对照导出成功。") + "左侧为原始 PDF，右侧为原位译文。" +
-        (result.missing ? "\n" + result.missing : "") + note);
-    } catch (error) {
-      if (error instanceof PDFExportCancelledError || task?.cancelled) return;
-      Zotero.logError(error as Error);
-      showMessage(reader, `左右对照导出失败：${(error as Error)?.message || String(error)}`);
-    }
-    return;
-  }
-
+  const parentTitle = String(parentItem.getField("title") || sourceAttachment?.getField("title") || "文献");
   const tempFile = Zotero.getTempDirectory();
   // A stable .pdf suffix must not depend on the length of the article title.
   tempFile.append(`bilingual-reader-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.pdf`);
@@ -614,16 +542,23 @@ export async function exportBilingualPDF(reader: any, button: HTMLButtonElement 
 
   try {
     const liveRoot = doc.querySelector("#sdt-content") as HTMLElement;
+    task?.reportProgress("正在准备阅读模式图像…");
     await preparePDFExportFigures(getActiveSDTView(reader), liveRoot, reader, task);
     const exportClone = liveRoot.cloneNode(true) as HTMLElement;
+    for (const fragment of exportClone.querySelectorAll("[data-bilingual-graphic-fragment][hidden]")) fragment.remove();
     const assets = await freezePDFExportImages(liveRoot, exportClone, task);
     task?.throwIfCancelled();
-    if ((assets.failed || assets.absentFigureCaptions) && !confirmMessage(reader,
-      `有 ${assets.failed} 个图像资源无法嵌入，${assets.absentFigureCaptions} 个图注未找到对应图片。是否继续导出已读取的内容？`)) return;
-
+    const missingImages = assets.failed + assets.absentFigureCaptions;
+    const suffix = unfinished > 0 || missingImages ? "中英对照翻译（部分内容）" : undefined;
     const html = buildExportHTML(doc, `${parentTitle} - 中英对照翻译`, exportClone);
+    task?.reportProgress("正在打印上下对照 PDF…");
     await printHTMLToPDF(html, tempFile, undefined, task);
-    await importExportedPDF(tempFile, sourceAttachment, unfinished > 0 ? "中英对照翻译（部分译文）" : undefined, task);
+    await importExportedPDF(tempFile, sourceAttachment, suffix, task);
+    const notes = [];
+    if (unfinished) notes.push(`${unfinished} 段尚未完成，可点击 🔄 补译后重新导出。`);
+    if (missingImages) notes.push(`${missingImages} 个图像或图注缺少资源。`);
+    showPDFExportComplete("已添加到文献主条目。", ...notes);
+    recordDiagnostic("local", "export", "success");
   } catch (error: any) {
     if (error instanceof PDFExportCancelledError || task?.cancelled) return;
     Zotero.logError(error as Error);
@@ -636,11 +571,53 @@ export async function exportBilingualPDF(reader: any, button: HTMLButtonElement 
       // The imported Zotero attachment has already copied the file.
     }
   }
-
-  showMessage(reader, unfinished > 0 ? "已生成部分译文 PDF。未完成段落可点击 🔄 补译后重新导出。" : "已生成中英对照 PDF，并保存到当前文献的 Zotero 附件中。");
 }
 
-export function renderReaderExportButton(event: any): void {
+function createPDFExportProgress(doc: Document, button: HTMLButtonElement) {
+  const icon = doc.createElement("span");
+  icon.className = "bilingual-reader-export-ring";
+  icon.setAttribute("aria-hidden", "true");
+  icon.style.cssText = "display:inline-grid; place-items:center; width:21px; height:21px; vertical-align:middle; pointer-events:none;";
+
+  const ring = doc.createElement("span");
+  ring.style.cssText = "grid-area:1/1; width:100%; height:100%; border-radius:50%; mask-image:radial-gradient(farthest-side, transparent calc(100% - 2.75px), black calc(100% - 2px));";
+  const stop = doc.createElement("span");
+  stop.style.cssText = "grid-area:1/1; width:7px; height:7px; border-radius:1.5px; background:currentColor;";
+  icon.append(ring, stop);
+  button.replaceChildren(icon);
+
+  let spinner: Animation | undefined;
+  const view = doc.defaultView;
+  const shouldSpin = view && !view.matchMedia("(prefers-reduced-motion: reduce)")?.matches;
+  return {
+    update(stage: string, done?: number, total?: number) {
+      const known = done !== undefined && total !== undefined && Number.isFinite(done) && Number.isFinite(total) && total > 0;
+      const percent = known ? Math.min(100, Math.max(0, done / total * 100)) : undefined;
+      const fill = percent ?? 28;
+      ring.style.background = `conic-gradient(currentColor ${fill}%, color-mix(in srgb, currentColor 20%, transparent) ${fill}%)`;
+      if (percent === undefined) {
+        if (shouldSpin && ring.isConnected && !spinner && typeof ring.animate === "function") {
+          spinner = ring.animate([{ transform: "rotate(0turn)" }, { transform: "rotate(1turn)" }],
+            { duration: 950, iterations: Infinity });
+        }
+      } else {
+        spinner?.cancel();
+        spinner = undefined;
+      }
+
+      stop.hidden = button.disabled;
+      const description = known ? `${stage} · ${done}/${total}` : stage;
+      const title = button.disabled ? description : `${description} · 点击停止`;
+      if (button.title !== title) {
+        button.title = title;
+        button.setAttribute("aria-label", title);
+      }
+    },
+    clear() { spinner?.cancel(); },
+  };
+}
+
+export function renderReaderExportButton(event: any, selectExport = choosePDFExport): void {
   const { reader, doc, append } = event || {};
   if (!reader || reader.type !== "pdf" || !doc || typeof append !== "function") return;
 
@@ -655,27 +632,26 @@ export function renderReaderExportButton(event: any): void {
           const existing = exportTasks.get(reader);
           if (existing) {
             if (existing.canCancel) {
-              existing.cancel();
               button.disabled = true;
-              button.title = "正在停止导出并清理临时文件…";
-              button.setAttribute("aria-label", button.title);
+              existing.reportProgress("正在停止导出…");
+              existing.cancel();
             }
             return;
           }
+          const choice = selectExport(reader);
+          if (!choice) return;
           const oldTitle = button.title;
+          const progress = createPDFExportProgress(doc, button);
           const task = new PDFExportTask(() => {
             button.disabled = true;
-            button.title = "正在保存 Zotero 附件，此阶段不可取消…";
-            button.setAttribute("aria-label", button.title);
-          });
+            progress.update("正在保存 Zotero 附件…");
+          }, progress.update);
           exportTasks.set(reader, task);
           button.setAttribute("aria-busy", "true");
-          button.textContent = "⏹️";
-          button.title = "正在导出，点击停止";
-          button.setAttribute("aria-label", button.title);
-          const provider = getPDFExportLayout() === "side-by-side" ? getPDFExportProvider() : "local";
+          progress.update("正在准备导出…");
+          const provider = choice === "stacked" ? "local" : choice;
           recordDiagnostic(provider,"export","start");
-          void exportBilingualPDF(reader, button, task).catch(error => {
+          void exportBilingualPDF(reader, choice, null, task).catch(error => {
             recordDiagnostic(provider,"export",task.cancelled?"cancelled":"failure");
             if (!task.cancelled && !(error instanceof PDFExportCancelledError)) {
               Zotero.logError(error as Error);
@@ -683,6 +659,7 @@ export function renderReaderExportButton(event: any): void {
             }
           }).finally(() => {
             exportTasks.delete(reader);
+            progress.clear();
             try {
               button.textContent = PRINTER_EMOJI;
               button.title = oldTitle;

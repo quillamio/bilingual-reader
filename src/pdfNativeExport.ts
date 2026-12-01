@@ -3,25 +3,25 @@ import { recordDiagnostic } from "./taskDiagnostics";
  * Export using native PDF parsing or an existing MinerU reading result.
  * Side-by-side embeds original PDF pages; stacked prints the parsed transcript.
  */
-import { getEngine, getCacheEngineTag, getMaxCharsPerRequest, getMixedRouteCacheTag,
-  getTranslationPageCount, getTranslateAllPages, getMaxConsecutiveErrors, getPDFSideRenderer, type PDFExportLayout } from "./settings";
+import { createTranslationRotation, getMaxConcurrent, getEngine, getCacheEngineTag, getMaxCharsPerRequest, getMixedRouteCacheTag,
+  getTranslationPageCount, getTranslateAllPages, getMaxConsecutiveErrors, type PDFSideRenderer, type PDFExportLayout } from "./settings";
 import { saveCachedTranslation } from "./translationCache";
 import { runParagraphPass } from "./translationCheckpoint";
 import { openTranslationCheckpoint } from "./zoteroCheckpoint";
 import { translateTextRouted, loadRoutedCachedResponse } from "./bilingualReader";
 import { TranslationRouteError, TranslationCancelledError } from "./translationRouter";
-import { isScientificPreserveOnly, validScientificTranslation, splitScientificText } from "./scientificText";
-import { printHTMLToPDF, importExportedPDF } from "./readerUI";
+import { isScientificPreserveOnly, normalizeTranslationSource, validScientificTranslation, splitScientificText } from "./scientificText";
+import { printHTMLToPDF, importExportedPDF, showPDFExportComplete } from "./readerUI";
 import { PDFPrintTimeoutError } from "./pdfExportUtils";
 import { PDFOperationTimeoutError, withPDFOperationDeadline } from "./pdfOperationDeadline";
 import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
-import { getNativePDFBackend, getDoclingEndpoint, parseWithLocalDocling } from "./pdfNativeDocling";
+import { getDoclingEndpoint, parseWithLocalDocling } from "./pdfNativeDocling";
 import { getNormalPDFProxy, getPDFPageLayout, parseNormalPDFWithPDFJS, renderPDFRegion } from "./pdfNativeRuntime";
 import { isCloudParser, CLOUD_NAMES } from "./pdfCloudModel";
-import { parseWithCloudProvider } from "./pdfCloudParsers";
+import { getCloudKey, parseWithCloudProvider } from "./pdfCloudParsers";
 import { composeSideBySidePDF, readOriginalAttachment, readPDFFile, writePDFFile } from "./pdfVectorExport";
 import { isManagedService, assertServiceConfigured } from "./serviceCatalog";
-import { describePDFParser, PDF_PARSER_NAMES, withoutBibliography, type NativeDocument, type NativeBlock } from "./pdfNativeModel";
+import { describePDFParser, PDF_PARSER_NAMES, withoutBibliography, type NativeDocument, type NativeBlock, type NativeParser } from "./pdfNativeModel";
 import { buildNativeBilingualHTML, buildTranslatedPageHTML, type NativeExportPage } from "./pdfNativeHtml";
 import { buildInPlacePageHTML, type PositionedPDFPage } from "./pdfInPlaceLayout";
 import { buildDirectRightPage } from "./pdfDirectExport";
@@ -54,14 +54,14 @@ function progress(button: HTMLButtonElement | null, text: string): void {
   button.setAttribute("aria-label", label);
 }
 async function translateSegment(
-  text: string, itemID: number, engine: ReturnType<typeof getEngine>, task?: PDFExportTask,
+  text: string, itemID: number, engine: ReturnType<typeof getEngine>, task?: PDFExportTask, rotate?: () => string,
 ): Promise<{ text: string; tag: string }> {
-  const chunks = splitScientificText(text, getMaxCharsPerRequest());
+  const chunks = splitScientificText(normalizeTranslationSource(text), getMaxCharsPerRequest());
   const translated: string[] = [];
   const tags = new Set<string>();
   for (const chunk of chunks) {
     try {
-      const response = await translateTextRouted(chunk, itemID, engine, task);
+      const response = await translateTextRouted(chunk, itemID, engine, task, false, rotate?.());
       translated.push(response.text);
       if (response.engineTag !== "scientific:preserved") tags.add(response.engineTag);
     } catch (error) {
@@ -84,6 +84,7 @@ export async function translateNativeDocument(
 ): Promise<Map<string, string>> {
   task?.throwIfCancelled();
   const engine = getEngine();
+  const rotate = createTranslationRotation(engine);
   const checkpoint = openTranslationCheckpoint(itemID, itemKey, engine);
   const engineTag = getCacheEngineTag(undefined, engine);
   const cutoff = getTranslationPageCount(document.pages.length);
@@ -111,13 +112,14 @@ export async function translateNativeDocument(
   try {
     await runParagraphPass({
       items: pending,
+      concurrency: rotate ? getMaxConcurrent() : 1,
       maxConsecutiveFailures: getMaxConsecutiveErrors(),
       countsAsConsecutiveFailure: error => !(error instanceof TranslationRouteError && error.rejectedTranslationOnly),
       cancelled: () => Boolean(isCancelled?.() || task?.cancelled),
       isCancellation: error => error instanceof PDFExportCancelledError || error instanceof TranslationCancelledError,
       translate: async block => {
         if (isManagedService(engine)) assertServiceConfigured(engine);
-        return translateSegment(block.text, itemID, engine, task);
+        return translateSegment(block.text, itemID, engine, task, rotate);
       },
       success: (block, result) => {
         translated.set(block.id, result.text);
@@ -213,7 +215,8 @@ export async function supplementReadingPDFPages(
 /** Keep the original on the left and print each positioned translation on the right. */
 export async function saveSideBySidePDF(
   reader: any, attachment: Zotero.Item, pages: PositionedPDFPage[], button: HTMLButtonElement | null, task?: PDFExportTask,
-  partial = false,
+  { partial = false, renderer = "auto", suffix = "左右对照翻译" }:
+    { partial?: boolean; renderer?: PDFSideRenderer; suffix?: string } = {},
 ): Promise<string> {
   const stamp = Date.now() + "-" + Math.random().toString(36).slice(2);
   const combined = Zotero.getTempDirectory();
@@ -223,7 +226,6 @@ export async function saveSideBySidePDF(
   let onContinuation = 0;
   let printIndex = 0;
   let fallbackPages = 0;
-  const renderer = getPDFSideRenderer();
   async function print(html: string, geometry?: { width: number; height: number }) {
     task?.throwIfCancelled();
     const temp = Zotero.getTempDirectory();
@@ -301,7 +303,7 @@ export async function saveSideBySidePDF(
     const paired = await composeSideBySidePDF(original, transcripts(), pages.length, task);
     if (!placed && !onContinuation) throw new Error("没有可导出的译文。");
     await writePDFFile(combined, paired, task);
-    await importExportedPDF(combined, attachment, partial ? "左右对照翻译（部分译文）" : "左右对照翻译", task);
+    await importExportedPDF(combined, attachment, partial ? suffix + "（部分译文）" : suffix, task);
     return (onContinuation ? `\n${onContinuation} 段无法安全放回原位，已加入对应原页的译文续页。` : "") +
       (fallbackPages ? `\n${fallbackPages} 页直接生成不可用，已使用兼容打印。` : "");
   } finally {
@@ -313,13 +315,16 @@ export async function saveSideBySidePDF(
 /** Export text parsed by the selected engine while preserving original artwork. */
 export async function exportNativePDFBilingual(
   reader: any, button: HTMLButtonElement | null = null, fallbackReading?: MinerUReadingResult,
-  layout: PDFExportLayout = "stacked", task?: PDFExportTask, selectedParser = getNativePDFBackend(),
+  layout: PDFExportLayout = "stacked", task?: PDFExportTask, selectedParser: NativeParser = "pdfjs",
 ): Promise<void> {
   if (!reader || typeof reader !== "object" || active.has(reader)) return;
   active.add(reader);
   const oldTitle = button?.title || "导出双语 PDF";
   try {
     task?.throwIfCancelled();
+    if (selectedParser === "paddleocr" && !getCloudKey("paddleocr")) {
+      throw new Error("请在插件设置中填写 PaddleOCR Access Token。");
+    }
     const sideBySide = layout === "side-by-side";
     const handle = !fallbackReading || sideBySide ? getNormalPDFProxy(reader) : null;
     if (!handle && (!fallbackReading || sideBySide)) throw new Error(
@@ -335,21 +340,25 @@ export async function exportNativePDFBilingual(
       : "将直接解析原始 PDF 的 " + count + " 页并翻译正文。";
     const outputDescription = sideBySide ? "左侧为原始 PDF，右侧在原文位置排入译文。"
       : "将导出按段落排列的上下对照译文。";
-    if (!confirm(reader, message + "\n" + outputDescription + "\n\n继续？")) return;
+    if (selectedParser !== "paddleocr" && !confirm(reader, message + "\n" + outputDescription + "\n\n继续？")) return;
 
     const provider = fallbackReading ? "mineru" : selectedParser;
     let parsed = fallbackReading?.document;
     let physical: NativeDocument | undefined;
+    const report = (label: string, done?: number, total?: number) => {
+      task?.reportProgress(label, done, total);
+      progress(button, label + (total && done !== undefined ? ` ${done}/${total}` : ""));
+    };
     if ((!parsed || sideBySide) && handle) {
-      progress(button, "正在提取 PDF.js 文本…");
+      report("正在提取 PDF.js 文本…");
       const fallback = physical = await parseNormalPDFWithPDFJS(handle,
-        ({ page, pages }) => progress(button, "解析 PDF：" + page + "/" + pages), undefined, sideBySide, task);
+        ({ page, pages }) => report("解析 PDF", page, pages), undefined, sideBySide, task);
       parsed ??= fallback;
       if (!fallbackReading && provider !== "pdfjs") {
-        if (isCloudParser(provider) && !confirm(reader,
+        if (provider !== "paddleocr" && isCloudParser(provider) && !confirm(reader,
           "即将把完整原始 PDF 上传到 " + CLOUD_NAMES[provider] + "。\n\n同意上传？")) return;
         try {
-          progress(button, "正在解析：" + PDF_PARSER_NAMES[provider]);
+          report("正在准备 " + PDF_PARSER_NAMES[provider] + " 解析…");
           const bytes = await readOriginalAttachment(attachment, task);
           parsed = provider === "docling"
             ? await withPDFOperationDeadline("Docling 解析", 310000,
@@ -358,6 +367,7 @@ export async function exportNativePDFBilingual(
               () => parseWithCloudProvider(provider, bytes, fallback, () => Boolean(task?.cancelled), task), undefined, task);
         } catch (error) {
           if (task?.cancelled || error instanceof PDFExportCancelledError) throw new PDFExportCancelledError();
+          if (provider === "paddleocr") throw error;
           if (!confirm(reader, "所选解析服务失败：" +
             (error as Error).message + "\n是否回退到 PDF.js 内置解析？")) return;
         }
@@ -370,7 +380,7 @@ export async function exportNativePDFBilingual(
     }
 
     const parserStatus = describePDFParser(parsed, provider);
-    progress(button, parserStatus + " · 正在准备译文…");
+    report("正在准备译文…");
     if (sideBySide && physical && parsed !== physical) {
       const geometry = physical;
       parsed = {
@@ -406,7 +416,7 @@ export async function exportNativePDFBilingual(
     if (!getTranslateAllPages()) parsed = { ...parsed, pages: withoutBibliography(parsed.pages) };
     const translated = await translateNativeDocument(
       parsed, itemID, String(attachment.key || itemID),
-      (done, total, status) => progress(button, parserStatus + " · 翻译 " + done + "/" + total + (status || "")), undefined, task,
+      (done, total, status) => report("正在翻译正文" + (status || ""), done, total), undefined, task,
       fallbackReading?.translations,
     );
     const cutoff = getTranslationPageCount(parsed.pages.length);
@@ -414,7 +424,7 @@ export async function exportNativePDFBilingual(
     const missing = missingPages.reduce((sum, page) => sum + page.count, 0);
     const complete = parsed.pages.some(page => page.blocks.some(block => translated.has(block.id) && !isScientificPreserveOnly(block.text)));
     if (!complete) { notify(reader, "没有成功完成的正文译文。不会生成空白附件；请检查服务后再次导出恢复任务。"); return; }
-    if (missing && !confirm(reader, "第 " + missingPages.map(page => page.page).join("、") + " 页共有 " + missing +
+    if (provider !== "paddleocr" && missing && !confirm(reader, "第 " + missingPages.map(page => page.page).join("、") + " 页共有 " + missing +
       " 个段落未完成翻译。已完成译文保留，稍后可再次导出补译。\n\n是否现在生成明确标记为「部分译文」的 PDF？")) return;
 
     if (sideBySide) {
@@ -425,9 +435,15 @@ export async function exportNativePDFBilingual(
           const text = translated.get(block.id);
           return text ? [{ text, heading: block.type === "heading", rects: block.lineRects || [] }] : [];
         }),
-      })), button, task, missing > 0);
-      notify(reader, (missing ? "已导出部分译文（" + missing + " 段未完成）。" : "左右对照导出成功。") + "左侧为原始 PDF，右侧为原位译文。" + note + "\n" + parserStatus +
-        (parsed.warnings.length ? "\n提示：" + parsed.warnings.slice(0, 3).join("；") : ""));
+      })), button, task, {
+        partial: missing > 0,
+        suffix: parsed.source === "paddleocr" ? "PaddleOCR 左右对照" : undefined,
+      });
+      recordDiagnostic(parsed.source === "paddleocr" ? "paddleocr" : "local", "export", "success");
+      const message = (missing ? "已导出部分译文（" + missing + " 段未完成）。" : "左右对照导出成功。") + "左侧为原始 PDF，右侧为原位译文。" + note + "\n" + parserStatus +
+        (parsed.warnings.length ? "\n提示：" + parsed.warnings.slice(0, 3).join("；") : "");
+      if (provider === "paddleocr") showPDFExportComplete(message);
+      else notify(reader, message);
       return;
     }
 
@@ -442,9 +458,10 @@ export async function exportNativePDFBilingual(
     temp.append("native-bilingual-" + Date.now() + "-" +
       Math.random().toString(36).slice(2, 9) + ".pdf");
     try {
-      progress(button, "正在打印上下对照译文…");
+      report("正在打印上下对照译文…");
       await printHTMLToPDF(buildNativeBilingualHTML(exportPages, title, parsed.source), temp, undefined, task);
-      await importExportedPDF(temp, attachment, missing ? "中英对照翻译（部分译文）" : undefined, task);
+      const suffix = parsed.source === "paddleocr" ? "PaddleOCR 上下对照" : "中英对照翻译";
+      await importExportedPDF(temp, attachment, missing ? suffix + "（部分译文）" : suffix, task);
     } finally {
       try { if (temp.exists()) temp.remove(false); } catch (_) { /* Temp only */ }
     }

@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { PDFExportQueue } from "../src/pdfExportQueue.ts";
+import { PDFExportTask, PDFExportCancelledError } from "../src/pdfExportTask.ts";
 import { translateBelinPDF, belinData, belinDownloadURL, signedBelinURL, outputType, checkBelinPDF } from "../src/belinDocClient.ts";
 const bytes = new TextEncoder().encode("%PDF-1.7\nsample\n%%EOF\n");
 const wrap=data=>({code:"200",data});
-function fixture({status=3,confirm=true,malformed=false,missingBatch=false,signed=false,encodedName,duplicate=false}={}) {
+function fixture({status=3,confirm=true,malformed=false,missingBatch=false,signed=false,encodedName,duplicate=false,concurrenceTask}={}) {
   const calls=[];
   let fileName;
   const request=async(method,url,headers,body,type)=>{
@@ -16,7 +18,7 @@ function fixture({status=3,confirm=true,malformed=false,missingBatch=false,signe
     assert.equal(headers["X-Api-Key"],"ft_test");
     if(url.endsWith("getModelList"))return wrap([{version:"mock-model",coefficient:1}]);
     if(url.endsWith("getMyWalletInfo"))return wrap({translateQuota:100,totalFreeTranslateQuota:500,useFreeTranslateQuota:25});
-    if(url.endsWith("getMySubscriptionInfo"))return wrap({uploadFileSize:30});
+    if(url.endsWith("getMySubscriptionInfo"))return wrap({uploadFileSize:30,concurrenceTask});
     if(url.endsWith("batchPresignedUploadUrl")) {
       [fileName]=JSON.parse(body).fileNameList;
       const query=signed ? "X-Amz-SignedHeaders=content-disposition%3Bhost" : "sig=secret";
@@ -83,4 +85,49 @@ test("accepts only the observed BelinDoc CloudFront distribution for downloads",
   assert.equal(signedBelinURL(url,"download"),url);
   assert.throws(()=>signedBelinURL(url));
   assert.throws(()=>signedBelinURL("https://another.cloudfront.net/test.pdf","download"));
+});
+
+test("independent exporters overlap and a cancelled queue entry never starts", async () => {
+  const cloud = new PDFExportQueue();
+  const other = new PDFExportQueue();
+  const events = [];
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const cancelled = new PDFExportTask();
+  const a = cloud.run(2, undefined, () => assert.fail(), async () => { events.push("a"); return first.promise; });
+  const b = cloud.run(2, undefined, () => assert.fail(), async () => { events.push("b"); return second.promise; });
+  const c = cloud.run(2, cancelled, () => events.push("queued"), async () => assert.fail("Cancelled task started"));
+  const d = other.run(1, undefined, () => assert.fail(), async () => { events.push("different provider"); });
+  await d;
+  assert.deepEqual(events, ["queued", "a", "b", "different provider"]);
+  cancelled.cancel();
+  await assert.rejects(c, PDFExportCancelledError);
+  first.resolve();
+  second.resolve();
+  await Promise.all([a, b]);
+  assert.equal(await cloud.run(2, undefined, () => assert.fail(), async () => 123), 123);
+});
+
+test("BelinDoc uses the advertised account limit and acquires a separate submit slot", async () => {
+  for (const [advertised, expected] of [[2, 2], [10, 3], [undefined, 1]]) {
+    const f = fixture({ concurrenceTask: advertised });
+    const gates = [];
+    const result = await translateBelinPDF(f.request, bytes, {
+      ...f.options,
+      runJob: async (limit, work) => {
+        assert.equal(limit, expected);
+        assert.ok(!f.calls.some(call => call.method === "PUT"));
+        gates.push("cloud");
+        return work();
+      },
+      submit: async work => {
+        assert.equal(f.calls.filter(call => call.method === "PUT").length, 1);
+        assert.ok(!f.calls.some(call => call.url.endsWith("batchSubmitTranslateTask")));
+        gates.push("submit");
+        return work();
+      },
+    });
+    assert.deepEqual(gates, ["cloud", "submit"]);
+    assert.deepEqual(result, bytes);
+  }
 });

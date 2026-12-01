@@ -21,6 +21,7 @@ const download = "https://paddleocr-store-4.bj.bcebos.com/result.jsonl?signature
 
 test("uploads one multipart PDF, polls the official API and downloads JSONL without the token", async () => {
   const calls = [];
+  const progress = [];
   const request = async (method, url, headers, body, format) => {
     calls.push(method + " " + url);
     if (method === "POST") {
@@ -35,14 +36,17 @@ test("uploads one multipart PDF, polls the official API and downloads JSONL with
     }
     if (url === jobs + "/job-1") {
       assert.equal(headers.Authorization, "Bearer synthetic-token");
-      return { code:0, data:calls.length === 2 ? {state:"running"} : {state:"done",resultUrl:{jsonUrl:download}} };
+      return { code:0, data:calls.length === 2 ? {state:"running",extractProgress:{totalPages:1,extractedPages:0}} : {state:"done",resultUrl:{jsonUrl:download}} };
     }
     assert.equal(url, download);
     assert.deepEqual(headers, {});
     assert.equal(format, "text");
     return result;
   };
-  const parsed = await parsePaddleOCR(request,pdf,"synthetic-token","PaddleOCR-VL-1.6",1,control);
+  const parsed = await parsePaddleOCR(request,pdf,"synthetic-token","PaddleOCR-VL-1.6",1,{
+    ...control, progress: (...args) => progress.push(args),
+  });
+  assert.deepEqual(progress, [["正在上传原始 PDF…"], ["云端 OCR 解析", 0, 1], ["正在下载 OCR 结果…"]]);
   assert.equal(calls.filter(call=>call.startsWith("POST")).length,1);
   const document = normalizePaddleOCR(base,parsed);
   const [text] = document.pages[0].blocks;

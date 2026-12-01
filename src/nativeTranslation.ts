@@ -1,3 +1,4 @@
+import { isDeepLVersionNotice } from "./scientificText";
 /**
  * Independent text translation engines for Bilingual Reader.
  * Implementations follow protocol conventions from
@@ -5,7 +6,7 @@
  */
 import { getServiceSetting, assertServiceConfigured, isManagedService } from "./serviceCatalog";
 import { getRequestTimeoutMs } from "./settings";
-import { translationHTTPError } from "./translationRouter";
+import { translationHTTPError, TranslationHTTPError, TranslationServiceNotice } from "./translationRouter";
 import { isBuiltInEngine, translateWithBuiltIn } from "./builtInTranslationServices";
 import { translateSignedService } from "./signedTranslationServices";
 import { translateEncryptedWebService } from "./encryptedWebTranslation";
@@ -41,7 +42,7 @@ async function fetchTranslation(
     const options: any = {
       headers,
       responseType,
-      timeout: getRequestTimeoutMs(),
+      timeout: getRequestTimeoutMs(), errorDelayMax: 0,
       followRedirects: false,
       debug: false,
     };
@@ -104,9 +105,8 @@ async function memoryTranslate(text: string): Promise<string> {
     const response = await fetchTranslation(
       "GET", "https://api.mymemory.translated.net/get?" + query.toString(),
     );
-    if (response?.responseStatus && Number(response.responseStatus) >= 400) {
-      throw new Error("MyMemory 返回额度或访问错误。");
-    }
+    const status = Number(response?.responseStatus);
+    if (status >= 400 && status < 600) throw new TranslationHTTPError(status);
     out.push(ensureText(response?.responseData?.translatedText, "MyMemory"));
   }
   return out.join(" ");
@@ -171,7 +171,10 @@ async function translateSingle(text: string, id: string): Promise<string> {
         },
         type: "plain", model_category: "normal",
         source: { lang: fr, text_list: [text] }, target: { lang: "zh" },
-      }, { referer: "https://transmart.qq.com/zh-CN/index" });
+      }, {
+        referer: "https://transmart.qq.com/zh-CN/index",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36",
+      });
       return ensureText(res?.auto_translation?.join("\n"), "腾讯 Transmart");
     }
     case "mymemory": return memoryTranslate(text);
@@ -192,7 +195,9 @@ async function translateSingle(text: string, id: string): Promise<string> {
           },
         },
       );
-      return ensureText(res?.result?.texts?.[0]?.text, "DeepL 网页翻译");
+      const result = res?.result?.texts?.[0]?.text;
+      if (isDeepLVersionNotice(result) || isDeepLVersionNotice(res?.error?.message)) throw new TranslationServiceNotice();
+      return ensureText(result, "DeepL 网页翻译");
     }
     case "baidu":
     case "baidufield": {

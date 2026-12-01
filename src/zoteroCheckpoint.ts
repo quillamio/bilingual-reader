@@ -30,7 +30,7 @@ export function clearTranslationCheckpoints(): number {
 export function getCheckpointDocumentCount(): number {
   try { return keys().length; } catch (_) { return 0; }
 }
-export function openTranslationCheckpoint(itemID: number, itemKey: string, engine: string) {
+export function openTranslationCheckpoint(itemID: number, itemKey: string, engine: string, bufferWrites = false) {
   const item = Zotero.Items.get(itemID);
   const identity = checkpointIdentity(Number(item?.libraryID || 0), String(item?.key || itemKey), itemID);
   const generation = clearGeneration;
@@ -55,6 +55,17 @@ export function openTranslationCheckpoint(itemID: number, itemKey: string, engin
     warning = "本地断点记录不可写或已达容量上限，本次翻译仍可继续，但部分新进度可能无法在重启后恢复。";
     Zotero.logError(new Error(warning));
   }
+  const buffered: { source: string; result?: { text: string; tag: string } }[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    if (!buffered.length) return;
+    const updates = buffered.splice(0);
+    if (available()) {
+      try { store.recordMany(updates); } catch (_) { warn(); }
+    }
+  };
   return {
     get(source: string, valid: (text: string) => boolean): CheckpointEntry | undefined {
       if (!available()) return undefined;
@@ -62,8 +73,15 @@ export function openTranslationCheckpoint(itemID: number, itemKey: string, engin
     },
     record(source: string, result?: { text: string; tag: string }): void {
       if (!available()) return;
-      try { store.record(source, result); } catch (_) { warn(); }
+      if (!bufferWrites) {
+        try { store.record(source, result); } catch (_) { warn(); }
+        return;
+      }
+      buffered.push({ source, result });
+      if (buffered.length >= 16) flush();
+      else timer ??= setTimeout(flush, 750);
     },
+    flush,
     warning: () => warning,
   };
 }

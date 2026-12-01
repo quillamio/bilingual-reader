@@ -48,7 +48,7 @@ async function request(method: "GET" | "POST" | "PUT", url: string,
   try {
     const xhr = await Zotero.HTTP.request(method, url, {
       body, headers, responseType, timeout, followRedirects: false,
-      noCache: true, debug: false,
+      noCache: true, debug: false, errorDelayMax: 0,
     } as any);
     if (xhr.status < 200 || xhr.status >= 300) throw Object.assign(new Error("HTTP 请求失败"), { status: xhr.status });
     return typeof xhr.response === "string" && responseType === "json"
@@ -301,7 +301,10 @@ async function paddleOCR(bytes: Uint8Array, key: string, model: string, base: Na
       (method, url, headers, body, format) => format === "text"
         ? downloadPaddleResult(url, task)
         : request(method, url, typeof body === "string" ? binary(encode(body)) : body, headers, "json", 60000),
-      bytes, key, model, base.pages.length, { check: verify, wait: ms => waitForPDFExport(ms, task) },
+      bytes, key, model, base.pages.length, {
+        check: verify, wait: ms => waitForPDFExport(ms, task),
+        progress: (label, done, total) => task?.reportProgress(label, done, total),
+      },
     );
     const result = normalizePaddleOCR(base, rows);
     recordDiagnostic("paddleocr", "parse", "success", undefined, result.pages.length);
@@ -323,7 +326,7 @@ export async function parseWithCloudProvider(provider: CloudParser, bytes: Uint8
     case "mineru": return mineru(bytes, key, model, base, check, task);
     case "mistral": return mistral(bytes, key, model, base);
     case "llamaparse": return llamaparse(bytes, key, model, base, check, task);
-    case "paddleocr": return paddleOCR(bytes, key, model, base, check, task);
+    case "paddleocr": return paddleOCR(bytes, key, PADDLE_MODELS[0], base, check, task);
     case "doc2x": case "mathpix": {
       const verify = () => { task?.throwIfCancelled(); cancelled(check); };
       const transport:ParseRequest = async (method,url,headers,body) => {

@@ -8,6 +8,14 @@ import type { PDFDocument, PDFPage } from "pdf-lib";
 import { PDF_DEADLINES, PDFOperationTimeoutError, withPDFOperationDeadline, writeTemporaryWithDeadline } from "./pdfOperationDeadline.ts";
 import type { PDFExportTask } from "./pdfExportTask.ts";
 
+export function localPDFBytes(bytes: ArrayLike<number>): Uint8Array {
+  if (bytes instanceof Uint8Array) return bytes;
+  // Gecko may return a byte view from the IO or reader compartment.
+  const local = new Uint8Array(bytes.length);
+  local.set(bytes);
+  return local;
+}
+
 export async function readPDFFile(file: any, maxBytes = 250 * 1024 * 1024, task?: PDFExportTask): Promise<Uint8Array> {
   task?.throwIfCancelled();
   const size = file.exists() ? Number(file.fileSize) : 0;
@@ -19,7 +27,7 @@ export async function readPDFFile(file: any, maxBytes = 250 * 1024 * 1024, task?
     const bytes = await withPDFOperationDeadline<Uint8Array>("PDF 文件读取", PDF_DEADLINES.fileRead,
       () => io.read(file.path, { maxBytes: size + 1 }), undefined, task);
     if (bytes.length !== size) throw new Error("读取期间 PDF 文件大小发生变化。");
-    return bytes;
+    return localPDFBytes(bytes);
   }
   // Legacy synchronous stream fallback: yield periodically so the UI can recover.
   const deadline = Date.now() + PDF_DEADLINES.fileRead;
@@ -94,28 +102,29 @@ async function embedPanel(out: PDFDocument, source: PDFPage,
 
 /** Pair each source once and keep overflow in the right panel of later sheets. */
 export async function composeSideBySidePDF(
-  original: Uint8Array, transcripts: AsyncIterable<{ pageIndex: number; bytes?: Uint8Array; continuation?: Uint8Array }>,
+  original: Uint8Array, transcripts: AsyncIterable<{ pageIndex: number; page?: PDFPage; bytes?: Uint8Array; continuation?: Uint8Array }>,
   expectedPages?: number, task?: PDFExportTask,
 ): Promise<Uint8Array> {
   task?.throwIfCancelled();
   const { PDFDocument, rgb } = await import("pdf-lib");
-  const source = await PDFDocument.load(original, { updateMetadata: false });
+  const source = await PDFDocument.load(localPDFBytes(original), { updateMetadata: false });
   const count = source.getPageCount();
   if (!count || (expectedPages !== undefined && count !== expectedPages)) {
     throw new Error("左右对照：原始页数不匹配。");
   }
+  task?.reportProgress("左右对照排版", 0, count);
   const out = await PDFDocument.create();
   const panelW = 595.28, panelH = 841.89, gutter = 16;
   let index = 0, sheets = 0;
   for await (const entry of transcripts) {
     task?.throwIfCancelled();
     if (entry.pageIndex !== index || index >= count) throw new Error("左右对照：译文页顺序错误或缺页。");
-    const translated = entry.bytes && await PDFDocument.load(entry.bytes, { updateMetadata: false });
+    const translated = entry.bytes && await PDFDocument.load(localPDFBytes(entry.bytes), { updateMetadata: false });
     if (translated && !translated.getPageCount()) throw new Error("左右对照：译文页面为空。");
-    const continuation = entry.continuation && await PDFDocument.load(entry.continuation, { updateMetadata: false });
+    const continuation = entry.continuation && await PDFDocument.load(localPDFBytes(entry.continuation), { updateMetadata: false });
     const originalPage = source.getPage(index);
     const left = await embedPanel(out, originalPage, panelW, panelH);
-    const rightPages = [...(translated?.getPages() || []), ...(continuation?.getPages() || [])];
+    const rightPages = [...(entry.page ? [entry.page] : translated?.getPages() || []), ...(continuation?.getPages() || [])];
     if (!rightPages.length) rightPages.push(originalPage);
     for (const [part, rightPage] of rightPages.entries()) {
       task?.throwIfCancelled();
@@ -129,9 +138,13 @@ export async function composeSideBySidePDF(
       sheets++;
     }
     index++;
+    task?.reportProgress("左右对照排版", index, count);
+    // Let each reader paint, and allow cancellation during large documents.
+    if (task && index < count) await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
   if (index !== count || !sheets) throw new Error("左右对照：原始页面未全部配对。");
   task?.throwIfCancelled();
+  task?.reportProgress("正在写入并校验双语 PDF…");
   const bytes = await out.save();
   task?.throwIfCancelled();
   if ((await PDFDocument.load(bytes, { updateMetadata: false })).getPageCount() !== sheets) {
@@ -142,19 +155,13 @@ export async function composeSideBySidePDF(
 
 /** Pair a whole translated document with the original in source-page order. */
 export async function pairTranslatedPDF(
-  original: Uint8Array, translated: PDFDocument, count: number, task?: PDFExportTask,
+  original: Uint8Array, translated: PDFDocument, task?: PDFExportTask,
 ): Promise<Uint8Array> {
-  if (translated.getPageCount() !== count) {
-    throw new Error("译文页数与原始 PDF 不一致，无法可靠左右配对。");
-  }
-  const { PDFDocument } = await import("pdf-lib");
+  const count = translated.getPageCount();
   async function* pages() {
     for (let pageIndex = 0; pageIndex < count; pageIndex++) {
       task?.throwIfCancelled();
-      const result = await PDFDocument.create();
-      const [page] = await result.copyPages(translated, [pageIndex]);
-      result.addPage(page);
-      yield { pageIndex, bytes: await result.save() };
+      yield { pageIndex, page: translated.getPage(pageIndex) };
     }
   }
   return composeSideBySidePDF(original, pages(), count, task);
