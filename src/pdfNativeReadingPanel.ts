@@ -5,6 +5,7 @@ import { readOriginalAttachment } from "./pdfVectorExport";
 import { translateNativeDocument } from "./pdfNativeExport";
 import { describePDFParser, withoutBibliography, type NativeDocument } from "./pdfNativeModel";
 import { getTranslateAllPages, getTranslationPageCount } from "./settings";
+import { registerAppearanceStyle } from "./translationAppearance";
 
 export interface MinerUReadingResult {
   document: NativeDocument;
@@ -49,7 +50,6 @@ function createPanel(doc: Document, onClose: () => void): {
     ".page h4{display:flex;justify-content:space-between;align-items:center;margin:0 0 12px;font-size:13px}",
     ".unit{margin-bottom:10px}",
     ".en{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 4px}",
-    ".zh{border-left:3px solid #c7354a;padding:2px 8px;margin:0 0 6px;white-space:pre-wrap;overflow-wrap:anywhere}",
   ].join("\n");
   const header = doc.createElement("div"); header.className = "head";
   const title = doc.createElement("strong"); title.textContent = "MinerU 上下对照";
@@ -63,6 +63,9 @@ function createPanel(doc: Document, onClose: () => void): {
   const root = doc.body || doc.documentElement;
   if (!root) throw new Error("PDF viewer document has no root element.");
   root.append(host);
+  const appearance = doc.createElement("style");
+  shadow.append(appearance);
+  registerAppearanceStyle(appearance, ".zh");
   return { host, body, status };
 }
 

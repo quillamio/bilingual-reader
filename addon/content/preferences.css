@@ -32,3 +32,37 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.br-appearance-card {
+  max-width: 760px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  padding: 12px;
+}
+.br-appearance-row, .br-appearance-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.br-appearance-preview {
+  margin: 12px 0;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  border-radius: 8px;
+  background: Canvas;
+  color: CanvasText;
+  line-height: 1.65;
+  font-size: 1rem;
+}
+.br-appearance-preview p { margin: 0 0 0.6em; }
+.br-appearance-controls {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) minmax(110px, 2fr);
+  align-items: center;
+  justify-items: start;
+  gap: 8px 12px;
+  margin-block: 12px;
+}
+.br-appearance-controls input[type="number"] { width: 90px; }
+.br-appearance-inline { justify-content: start; }

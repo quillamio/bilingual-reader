@@ -16,3 +16,4 @@ pref("translateAllPages", false);
 pref("cacheMaxEntries", 1500);
 
 pref("checkpoint.enabled", true);
+pref("translationAppearance", "{}");

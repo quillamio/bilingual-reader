@@ -47,6 +47,11 @@ import { getCloudKey, setCloudKey } from "../pdfCloudParsers";
 import { checkBelinConnection } from "../belinDocClient";
 import { checkPaddleConnection } from "../paddleOCRClient";
 
+import {
+  DEFAULT_APPEARANCE, getTranslationAppearance, registerAppearanceStyle, setTranslationAppearance,
+  type TranslationAppearance,
+} from "../translationAppearance";
+
 const PROJECT_URL = "https://github.com/quillamio/bilingual-reader";
 
 function getElement<T extends HTMLElement>(doc: Document, id: string): T | null {
@@ -380,12 +385,56 @@ function registerExternalLink(doc: Document, id: string, url: string): void {
   );
 }
 
+function bindTranslationAppearance(doc: Document): void {
+  const section = getElement(doc, "bilingualreader-appearance-section");
+  if (!section) return;
+  const style = doc.createElementNS("http://www.w3.org/1999/xhtml", "style") as HTMLStyleElement;
+  section.append(style);
+  registerAppearanceStyle(style, "#br-appearance-example");
+  const controls = [
+    ["preset", "preset"], ["font", "font"], ["size", "size"], ["lineHeight", "line-height"],
+    ["accent", "accent"], ["color", "color"], ["customColor", "custom-color"], ["bold", "bold"],
+  ] as const;
+  const sync = () => {
+    const value = getTranslationAppearance();
+    for (const [key, id] of controls) {
+      const control = getElement<HTMLInputElement | HTMLSelectElement>(doc, "br-appearance-" + id);
+      if (!control) continue;
+      if (key === "customColor" || key === "bold") (control as HTMLInputElement).checked = value[key];
+      else control.value = String(value[key]);
+      if (key === "color") control.disabled = !value.customColor;
+    }
+  };
+  sync();
+  for (const [key, id] of controls) {
+    const control = getElement<HTMLInputElement | HTMLSelectElement>(doc, "br-appearance-" + id);
+    onPreferenceEdit(control, input => {
+      const next = getTranslationAppearance();
+      let value: string | number | boolean = input.value;
+      if (key === "customColor" || key === "bold") value = (input as HTMLInputElement).checked;
+      if (key === "size" || key === "lineHeight") {
+        if (!input.validity.valid || !Number.isFinite((input as HTMLInputElement).valueAsNumber)) {
+          throw new Error("请输入有效范围内的数值。");
+        }
+        value = (input as HTMLInputElement).valueAsNumber;
+      }
+      setTranslationAppearance({ ...next, [key]: value } as TranslationAppearance);
+      sync();
+    }, key === "accent" || key === "color");
+  }
+  getElement<HTMLButtonElement>(doc, "br-appearance-reset")?.addEventListener("click", () => {
+    setTranslationAppearance(DEFAULT_APPEARANCE);
+    sync();
+  });
+}
+
 export async function registerPrefsScripts(window: Window): Promise<void> {
   const doc = window.document;
   const root = getElement<HTMLElement>(doc, "bilingualreader-settings-root");
   if (!root || root.dataset.initialized === "true") return;
   root.dataset.initialized = "true";
 
+  bindTranslationAppearance(doc);
   renderServiceSelector(doc);
   const engine = getElement<HTMLSelectElement>(doc, "bilingualreader-engine");
   if (engine) engine.value = getEngine();

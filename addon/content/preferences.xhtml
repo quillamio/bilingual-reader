@@ -25,6 +25,53 @@
   </html:label>
 </groupbox>
 
+
+<groupbox class="bilingualreader-preferences-section" id="bilingualreader-appearance-section">
+  <label><html:h3>译文样式</html:h3></label>
+  <html:p>选择用于区分原文与译文的显示效果。更改实时生效，无需重新翻译。</html:p>
+  <html:div class="br-appearance-card">
+    <html:div class="br-appearance-row">
+      <html:label for="br-appearance-preset">译文显示样式</html:label>
+      <html:select id="br-appearance-preset">
+        <html:option value="quote">引用样式（默认）</html:option>
+        <html:option value="plain">纯文本</html:option>
+        <html:option value="highlight">浅色背景</html:option>
+        <html:option value="dashed">虚线分隔</html:option>
+        <html:option value="underline">点状下划线</html:option>
+        <html:option value="card">边框卡片</html:option>
+      </html:select>
+    </html:div>
+    <html:div class="br-appearance-preview">
+      <html:p>The results suggest that cumulative exposure may better reflect sustained disease burden.</html:p>
+      <html:div id="br-appearance-example" lang="zh-CN">研究结果表明，累积暴露可能更好地反映持续的疾病负担。</html:div>
+    </html:div>
+    <html:div class="br-appearance-controls">
+      <html:label for="br-appearance-font">字体</html:label>
+      <html:select id="br-appearance-font">
+        <html:option value="inherit">跟随原文</html:option>
+        <html:option value="sans">无衬线（苹方 / 微软雅黑）</html:option>
+        <html:option value="serif">衬线（宋体）</html:option>
+        <html:option value="mono">等宽字体</html:option>
+      </html:select>
+      <html:label for="br-appearance-size">相对字号 (%)</html:label>
+      <html:input type="number" id="br-appearance-size" min="70" max="150" step="5"/>
+      <html:label for="br-appearance-line-height">行距 (%)</html:label>
+      <html:input type="number" id="br-appearance-line-height" min="120" max="220" step="5"/>
+      <html:label for="br-appearance-accent">装饰颜色</html:label>
+      <html:input type="color" id="br-appearance-accent"/>
+      <html:label for="br-appearance-custom-color">自定义译文颜色</html:label>
+      <html:div class="br-appearance-inline">
+        <html:input type="checkbox" id="br-appearance-custom-color"/>
+        <html:input type="color" id="br-appearance-color" aria-label="译文字体颜色"/>
+      </html:div>
+      <html:label for="br-appearance-bold">加粗译文</html:label>
+      <html:input type="checkbox" id="br-appearance-bold"/>
+    </html:div>
+    <html:button type="button" id="br-appearance-reset">恢复默认样式</html:button>
+  </html:div>
+  <html:p>适用于阅读模式与 MinerU 上下对照；PDF 导出使用独立排版。</html:p>
+</groupbox>
+
 <groupbox class="bilingualreader-preferences-section" id="bilingualreader-native-section">
   <label><html:h3>左右对照 PDF</html:h3></label>
   <hbox align="center">

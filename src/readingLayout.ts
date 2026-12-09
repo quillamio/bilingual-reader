@@ -108,6 +108,10 @@ export function observeReadingLayout(view: any, doc: Document, reader?: any, rec
   schedule();
 }
 
+export function refreshReadingLayout(doc: Document): void {
+  layouts.get(doc)?.refresh();
+}
+
 /** Call after removing translations so the original layout is drawn once. */
 export function cleanupReadingLayout(doc: Document): void {
   const observer = layouts.get(doc);

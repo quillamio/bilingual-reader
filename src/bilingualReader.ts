@@ -40,7 +40,8 @@ import { isBuiltInEngine, translateWithBuiltIn } from "./builtInTranslationServi
 import { isManagedService, getServiceDefinition, assertServiceConfigured } from "./serviceCatalog";
 import { translateNativeParagraph } from "./nativeTranslation";
 import { registerGraphicalAbstractCrops } from "./pdfReadingFigures";
-import { cleanupReadingLayout, observeReadingLayout } from "./readingLayout";
+import { cleanupReadingLayout, observeReadingLayout, refreshReadingLayout } from "./readingLayout";
+import { registerAppearanceStyle } from "./translationAppearance";
 
 const PLUGIN_ID = "bilingual-reader@zotero.local";
 const TARGET_LANG = "zh-CN";
@@ -486,16 +487,6 @@ function installStyles(doc: Document): void {
   const style = doc.createElement("style");
   style.id = STYLE_ID;
   style.textContent = `
-    .${TRANSLATION_CLASS} {
-      box-sizing: border-box;
-      border-left: 4px solid #c7354a;
-      margin: 0.65em 0 1.25em;
-      padding: 0.45em 0.95em;
-      line-height: 1.75;
-      font-size: 1em;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
     [data-bilingual-graphic-fragment][hidden] { display: none !important; }
     .${TRANSLATION_CLASS}[data-state="loading"] {
       opacity: 0.62;
@@ -508,6 +499,9 @@ function installStyles(doc: Document): void {
 
   const target = doc.head || doc.documentElement;
   target?.append(style);
+  const appearance = doc.createElement("style");
+  target?.append(appearance);
+  registerAppearanceStyle(appearance, "." + TRANSLATION_CLASS, () => refreshReadingLayout(doc));
 }
 
 function isTranslatableElement(element: HTMLElement): boolean {
