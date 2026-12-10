@@ -3,14 +3,14 @@ import { recordDiagnostic } from "./taskDiagnostics";
  * Export using native PDF parsing or an existing MinerU reading result.
  * Side-by-side embeds original PDF pages; stacked prints the parsed transcript.
  */
-import { createTranslationRotation, getMaxConcurrent, getEngine, getCacheEngineTag, getMaxCharsPerRequest, getMixedRouteCacheTag,
+import { createTranslationRotation, getMaxConcurrent, getEngine, getCacheEngineTag,
   getTranslationPageCount, getTranslateAllPages, getMaxConsecutiveErrors, type PDFSideRenderer, type PDFExportLayout } from "./settings";
 import { saveCachedTranslation } from "./translationCache";
 import { runParagraphPass } from "./translationCheckpoint";
 import { openTranslationCheckpoint } from "./zoteroCheckpoint";
-import { translateTextRouted, loadRoutedCachedResponse } from "./bilingualReader";
-import { TranslationRouteError, TranslationCancelledError } from "./translationRouter";
-import { isScientificPreserveOnly, normalizeTranslationSource, validScientificTranslation, splitScientificText } from "./scientificText";
+import { translateTextRouted, loadRoutedCachedResponse, getParagraphTranslationBudget, translateTextLimited } from "./bilingualReader";
+import { TranslationRouteError, TranslationCancelledError, type RouterCancellation } from "./translationRouter";
+import { isScientificPreserveOnly, validScientificTranslation } from "./scientificText";
 import { printHTMLToPDF, importExportedPDF, showPDFExportComplete } from "./readerUI";
 import { PDFPrintTimeoutError } from "./pdfExportUtils";
 import { PDFOperationTimeoutError, withPDFOperationDeadline } from "./pdfOperationDeadline";
@@ -54,24 +54,20 @@ function progress(button: HTMLButtonElement | null, text: string): void {
   button.setAttribute("aria-label", label);
 }
 async function translateSegment(
-  text: string, itemID: number, engine: ReturnType<typeof getEngine>, task?: PDFExportTask, rotate?: () => string,
+  text: string, itemID: number, key: string, engine: ReturnType<typeof getEngine>,
+  cancellation?: RouterCancellation, rotate?: () => string,
 ): Promise<{ text: string; tag: string }> {
-  const chunks = splitScientificText(normalizeTranslationSource(text), getMaxCharsPerRequest());
-  const translated: string[] = [];
-  const tags = new Set<string>();
-  for (const chunk of chunks) {
-    try {
-      const response = await translateTextRouted(chunk, itemID, engine, task, false, rotate?.());
-      translated.push(response.text);
-      if (response.engineTag !== "scientific:preserved") tags.add(response.engineTag);
-    } catch (error) {
-      if (error instanceof TranslationCancelledError || task?.cancelled) throw new PDFExportCancelledError();
-      throw error;
-    }
+  const deadline = Date.now() + getParagraphTranslationBudget(engine);
+  try {
+    const response = await translateTextLimited(text,
+      chunk => translateTextRouted(chunk, itemID, engine, cancellation, false, rotate?.(), deadline),
+      engine, key, Boolean(rotate) && getMaxConcurrent() > 1);
+    if (isUntranslated(text, response.text)) throw new Error("合并译文未通过科学文本校验。");
+    return { text: response.text, tag: response.engineTag };
+  } catch (error) {
+    if (error instanceof TranslationCancelledError || cancellation?.cancelled) throw new PDFExportCancelledError();
+    throw error;
   }
-  const result = translated.join(" ").trim();
-  if (isUntranslated(text, result)) throw new Error("合并译文未通过科学文本校验。");
-  return { text: result, tag: tags.size === 1 ? [...tags][0] : getMixedRouteCacheTag(engine) };
 }
 
 export async function translateNativeDocument(
@@ -80,7 +76,7 @@ export async function translateNativeDocument(
   itemKey: string,
   onProgress?: (done: number, total: number, status?: string) => void,
   isCancelled?: () => boolean, task?: PDFExportTask,
-  seed?: ReadonlyMap<string, string>,
+  seed?: ReadonlyMap<string, string>, cancellation?: RouterCancellation,
 ): Promise<Map<string, string>> {
   task?.throwIfCancelled();
   const engine = getEngine();
@@ -119,7 +115,7 @@ export async function translateNativeDocument(
       isCancellation: error => error instanceof PDFExportCancelledError || error instanceof TranslationCancelledError,
       translate: async block => {
         if (isManagedService(engine)) assertServiceConfigured(engine);
-        return translateSegment(block.text, itemID, engine, task, rotate);
+        return translateSegment(block.text, itemID, itemKey, engine, task ?? cancellation, rotate);
       },
       success: (block, result) => {
         translated.set(block.id, result.text);

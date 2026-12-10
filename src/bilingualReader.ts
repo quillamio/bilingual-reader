@@ -30,15 +30,17 @@ import {
   loadCachedTranslation,
   saveCachedTranslation,
 } from "./translationCache";
-import { buildBatchPayload, packBatchItems, parseBatchResult } from "./translationPipeline";
+import { buildBatchPayload, packBatchItems, parsePartialBatchResult } from "./translationPipeline";
 import { runParagraphPass } from "./translationCheckpoint";
 import { openTranslationCheckpoint, type ZoteroCheckpoint } from "./zoteroCheckpoint";
 import { CancellationToken } from "./cancellationToken";
 import { isDeepLVersionNotice, isScientificPreserveOnly, normalizeTranslationSource, scientificSpans, validScientificTranslation, splitScientificText, translateScientificRequest } from "./scientificText";
-import { TranslationRouter, TranslationCancelledError, TranslationRouteError, TranslationServiceNotice, translationHTTPError, type RouterCancellation } from "./translationRouter";
-import { isBuiltInEngine, translateWithBuiltIn } from "./builtInTranslationServices";
+import { TranslationRouter, TranslationCancelledError, TranslationRouteError, TranslationServiceNotice, translationHTTPError, remainingTranslationTime, TranslationTimeoutError, type RouterCancellation, type TranslationRequestControl, type RoutePhase } from "./translationRouter";
+import { isBuiltInEngine, translateWithBuiltIn, translateBingBatch } from "./builtInTranslationServices";
 import { isManagedService, getServiceDefinition, assertServiceConfigured } from "./serviceCatalog";
 import { translateNativeParagraph } from "./nativeTranslation";
+import { recordDiagnostic } from "./taskDiagnostics";
+import { requestTranslationHTTP } from "./translationHTTP";
 import { registerGraphicalAbstractCrops } from "./pdfReadingFigures";
 import { cleanupReadingLayout, observeReadingLayout, refreshReadingLayout } from "./readingLayout";
 import { registerAppearanceStyle } from "./translationAppearance";
@@ -52,6 +54,15 @@ const STYLE_ID = "bilingual-reader-style";
 const PREFERENCES_PANE_ID = "bilingual-reader-preferences";
 const MAHJONG_EMOJI = "🀄";
 const WEB_TRANSLATION_TIMEOUT_MS = 12_000;
+const FREE_PARAGRAPH_BUDGET_MS = 30_000;
+const FREE_RETRY_BUDGET_MS = 15_000;
+
+type RouteProgress = (phase: RoutePhase, id: string) => void;
+export function getParagraphTranslationBudget(engine: TranslationEngine): number {
+  const service = engine === "pdftranslate" ? getResolvedPDFTranslateService() : engine;
+  return getServiceDefinition(service)?.group === "free"
+    ? FREE_PARAGRAPH_BUDGET_MS : getRequestTimeoutMs();
+}
 const MAX_BATCHED_PARAGRAPH_CHARS = 800;
 
 type ParagraphDisplay = { state: "loading" | "paused" | "error"; text: string };
@@ -64,6 +75,7 @@ interface ReaderParagraph {
   translation?: string;
   display?: ParagraphDisplay;
   pageIndex?: number;
+  retry?: () => void;
 }
 
 interface RunState {
@@ -73,6 +85,7 @@ interface RunState {
 }
 
 const runStates = new WeakMap<object, RunState>();
+const blockText = new WeakMap<HTMLDivElement, string>();
 
 interface TranslationResponse {
   text: string;
@@ -134,7 +147,7 @@ async function translateWithPDFTranslate(
   return { text: result, engineTag: getCacheEngineTag(actualService, "pdftranslate") };
 }
 
-async function translateWithOllama(text: string): Promise<TranslationResponse> {
+async function translateWithOllama(text: string, control?: TranslationRequestControl): Promise<TranslationResponse> {
   const baseURL = getOllamaURL();
   const model = getOllamaModel();
   const url = `${baseURL}/api/chat`;
@@ -159,14 +172,14 @@ async function translateWithOllama(text: string): Promise<TranslationResponse> {
     },
   };
 
-  const xhr = await Zotero.HTTP.request("POST", url, {
+  const xhr = await requestTranslationHTTP("POST", url, {
     headers: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
     responseType: "json",
     timeout: getRequestTimeoutMs(),
-  });
+  }, control);
 
   if (!xhr || xhr.status < 200 || xhr.status >= 300) {
     throw new Error(`Ollama 请求失败：HTTP ${xhr?.status || "unknown"}`);
@@ -192,37 +205,38 @@ export async function translateText(
   text: string,
   itemID: number,
   engine: TranslationEngine,
+  control?: TranslationRequestControl,
 ): Promise<TranslationResponse> {
   if (engine === "ollama") {
-    return translateWithOllama(text);
+    return translateWithOllama(text, control);
   }
   if (isManagedService(engine)) {
     const translated = isBuiltInEngine(engine)
-      ? await translateWithBuiltIn(text, engine)
-      : await translateNativeParagraph(text, engine);
+      ? await translateWithBuiltIn(text, engine, control)
+      : await translateNativeParagraph(text, engine, control);
     return { text: translated, engineTag: getCacheEngineTag(undefined, engine) };
   }
   return translateWithPDFTranslate(text, itemID);
 }
 
-const translationRouter = new TranslationRouter();
+const translationRouter = new TranslationRouter(undefined, undefined, undefined, getMaxConcurrent);
+
+function routeEngine(id: string) {
+  const group = getRouteProviderGroup(id);
+  const free = getServiceDefinition(id === "pdftranslate" ? getResolvedPDFTranslateService() : id)?.group === "free";
+  const minimum = group === "bing" ? 250 : group === "google" ? 750 : id === "pdftranslate" || free ? 1000 : 0;
+  return { id, group, gapMs: Math.max(getRequestGapMs(), minimum), timeoutMs: free ? WEB_TRANSLATION_TIMEOUT_MS : undefined };
+}
 
 function routeTranslation(
   text: string, itemID: number, engines: string[], accept: (result: string) => string | undefined,
-  cancellation?: RouterCancellation,
+  cancellation?: RouterCancellation, deadline?: number, onProgress?: RouteProgress,
 ): Promise<TranslationResponse> {
-  const configuredGap = getRequestGapMs();
   return translationRouter.translate({
-    engines: engines.map(id => {
-      const group = getRouteProviderGroup(id);
-      const minimum = group === "bing" ? 250 : group === "google" ? 750
-        : id === "pdftranslate" || getServiceDefinition(id)?.group === "free" ? 1000 : 0;
-      const free = getServiceDefinition(id === "pdftranslate" ? getResolvedPDFTranslateService() : id)?.group === "free";
-      return { id, group, gapMs: Math.max(configuredGap, minimum), timeoutMs: free ? WEB_TRANSLATION_TIMEOUT_MS : undefined };
-    }),
-    timeoutMs: getRequestTimeoutMs(), cancellation,
-    request: async id => {
-      try { return await translateText(text, itemID, id); }
+    engines: engines.map(routeEngine),
+    timeoutMs: getRequestTimeoutMs(), cancellation, deadline, onProgress,
+    request: async (id, control) => {
+      try { return await translateText(text, itemID, id, control); }
       catch (error) { throw translationHTTPError(error) || error; }
     },
     validate: response => {
@@ -237,20 +251,19 @@ function routeTranslation(
 
 export async function translateTextRouted(
   text: string, itemID: number, primary: TranslationEngine, cancellation?: RouterCancellation,
-  batch = false, preferred?: TranslationEngine,
+  batch = false, preferred?: TranslationEngine, deadline?: number, onProgress?: RouteProgress,
 ): Promise<TranslationResponse> {
   const rotation = preferred === undefined ? [] : getRotationEngines(primary);
   const eligible = rotation.length ? rotation : getRouteEngines(primary);
   const preferredEngine = preferred && eligible.includes(preferred) ? preferred : primary;
   const engines = [preferredEngine, ...eligible.filter(id => id !== preferredEngine)];
-  if (rotation.length && !translationRouter.isReady(getRouteProviderGroup(preferredEngine))) {
-    const next = engines.findIndex(id => translationRouter.isReady(getRouteProviderGroup(id)));
-    if (next > 0) engines.unshift(...engines.splice(next, 1));
+  if (rotation.length) {
+    engines.splice(0, engines.length, ...translationRouter.prioritize(engines.map(routeEngine)).map(engine => engine.id));
   }
   const first = engines[0];
-  if (batch) return routeTranslation(text, itemID, engines, value => value, cancellation);
+  if (batch) return routeTranslation(text, itemID, engines, value => value, cancellation, deadline, onProgress);
   const translateThrough = (providers: string[]) => translateScientificRequest(text,
-    (payload, accept) => routeTranslation(payload, itemID, providers, accept, cancellation),
+    (payload, accept) => routeTranslation(payload, itemID, providers, accept, cancellation, deadline, onProgress),
     getMaxCharsPerRequest(), () => Boolean(cancellation?.cancelled));
   // Recover scientific tokens on the primary service before trying another
   // provider. Sending unprotected copies to each provider can repeat the same loss.
@@ -258,7 +271,8 @@ export async function translateTextRouted(
   const alternatives = engines.slice(1).filter(id => getRouteProviderGroup(id) !== firstGroup);
   try { return await translateThrough([first]); }
   catch (firstError) {
-    if (isCancellationError(firstError) || cancellation?.cancelled || !alternatives.length) throw firstError;
+    if (firstError instanceof TranslationTimeoutError || isCancellationError(firstError) || cancellation?.cancelled || !alternatives.length) throw firstError;
+    onProgress?.("switch", alternatives[0]);
     try { return await translateThrough(alternatives); }
     catch (nextError) {
       if (!(firstError instanceof TranslationRouteError) || !(nextError instanceof TranslationRouteError)) throw nextError;
@@ -270,52 +284,73 @@ export async function translateTextRouted(
   }
 }
 
+const batchQuality = new Map<string, number>();
+
 function prepareReadingBatches(
   texts: string[], engine: TranslationEngine, itemID: number, cancellation: RouterCancellation,
-  rotate?: () => string,
-): Map<string, () => Promise<Map<string, TranslationResponse>>> {
-  const lookup = new Map<string, () => Promise<Map<string, TranslationResponse>>>();
-  if (engine !== "pdftranslate" || !isBuiltInEngine(getResolvedPDFTranslateService())) return lookup;
-  const maxItems = getMaxBatchParagraphs();
+  rotating: boolean,
+): Map<string, (deadline: number, progress: RouteProgress) => Promise<Map<string, TranslationResponse>>> {
+  const lookup = new Map<string, (deadline: number, progress: RouteProgress) => Promise<Map<string, TranslationResponse>>>();
+  const service = engine === "pdftranslate" ? getResolvedPDFTranslateService() : engine;
+  if (!isBuiltInEngine(service)) return lookup;
+  const quality = batchQuality.get(engine) ?? 1;
+  const maxItems = Math.min(getMaxBatchParagraphs(), quality < 0.65 ? 2 : Infinity);
   if (maxItems < 2) return lookup;
-  // Leave the first visible paragraph on its own so it can appear immediately.
+  const nativeBing = engine === "bing";
+  let batchFormatUnsupported = false;
   const candidates = [...new Set(texts)].slice(1)
     .filter(text => text.length <= MAX_BATCHED_PARAGRAPH_CHARS && !isScientificPreserveOnly(text) &&
       !/\[\[\s*BRSEG/iu.test(text));
   const batches = packBatchItems(candidates.map((source, index) => ({
     id: String(index), source, text: normalizeTranslationSource(source),
-  })),
-    Math.min(getMaxCharsPerRequest(), rotate ? 420 : 2800), maxItems);
-  const unsupported = new Set<string>();
-  async function requestBatch(group: typeof batches[number]): Promise<Map<string, TranslationResponse>> {
+  })), Math.min(getMaxCharsPerRequest(), rotating && !nativeBing ? 420 : 2800), maxItems);
+  async function requestBatch(
+    group: typeof batches[number], deadline: number, onProgress: RouteProgress,
+  ): Promise<Map<string, TranslationResponse>> {
     const results = new Map<string, TranslationResponse>();
-    const provider = rotate?.() ?? engine;
-    if (unsupported.has(provider) || (rotate && !translationRouter.isReady(getRouteProviderGroup(provider)))) return results;
-    let translations: string[] = [];
+    if (batchFormatUnsupported || (rotating && !translationRouter.isReady(getRouteProviderGroup(engine)))) return results;
+    const batchDeadline = Math.min(deadline, Date.now() + WEB_TRANSLATION_TIMEOUT_MS);
+    const started = Date.now();
     try {
-      // A failed batch can retry paragraph by paragraph through the usual route.
-      const response = await routeTranslation(buildBatchPayload(group), itemID, [provider], output => {
-        const parsed = parseBatchResult(output, group.length);
-        if (!parsed) return undefined;
-        translations = parsed;
-        return output;
-      }, cancellation);
+      let translations: (string | undefined)[] = [];
+      let engineTag: string;
+      if (nativeBing) {
+        translations = await translationRouter.translate({
+          engines: [routeEngine(engine)], timeoutMs: getRequestTimeoutMs(), deadline: batchDeadline,
+          cancellation, onProgress, request: (_, control) => translateBingBatch(group.map(item => item.text), control),
+          validate: rows => rows.some(Boolean),
+        });
+        engineTag = getCacheEngineTag(undefined, engine);
+      } else {
+        const response = await routeTranslation(buildBatchPayload(group), itemID, [engine], output => {
+          const parsed = parsePartialBatchResult(output, group.length);
+          if (!parsed) batchFormatUnsupported = true;
+          if (!parsed?.some(Boolean)) return undefined;
+          translations = parsed;
+          return output;
+        }, cancellation, batchDeadline, onProgress);
+        engineTag = response.engineTag;
+      }
       group.forEach(({ source }, index) => {
         const translated = translations[index];
-        if (!isFailureText(translated) && validScientificTranslation(source, translated)) {
-          results.set(source, { text: translated, engineTag: response.engineTag });
+        if (translated && !isFailureText(translated) && validScientificTranslation(source, translated)) {
+          results.set(source, { text: translated, engineTag });
         }
       });
     } catch (error) {
       if (cancellation.cancelled || isCancellationError(error)) throw error;
     }
-    if (!results.size) unsupported.add(provider);
+    const fraction = results.size / group.length;
+    const previous = batchQuality.get(engine) ?? 1;
+    batchQuality.set(engine, previous * 0.75 + fraction * 0.25);
+    recordDiagnostic(engine, "batch", fraction === 1 ? "success" : fraction === 0 ? "failure" : "partial",
+      undefined, group.length, Date.now() - started);
     return results;
   }
   for (const group of batches) {
     if (group.length < 2) continue;
     let result: Promise<Map<string, TranslationResponse>> | undefined;
-    for (const item of group) lookup.set(item.source, () => result ??= requestBatch(group));
+    for (const item of group) lookup.set(item.source, (deadline, progress) => result ??= requestBatch(group, deadline, progress));
   }
   return lookup;
 }
@@ -336,30 +371,62 @@ export function loadRoutedCachedTranslation(
   return loadRoutedCachedResponse(itemKey, text, engine, invalid)?.text;
 }
 
-async function translateTextLimited(
+export async function translateTextLimited(
   text: string,
-  request: (chunk: string) => Promise<TranslationResponse>,
+  request: (chunk: string, index: number, total: number) => Promise<TranslationResponse>,
   engine: TranslationEngine,
+  itemKey: string,
+  parallel: boolean,
 ): Promise<TranslationResponse> {
   const group = getRouteProviderGroup(engine);
   const maxChars = getMaxCharsPerRequest();
   const denseWebParagraph = (group === "google" || group === "bing") &&
     text.length > MAX_BATCHED_PARAGRAPH_CHARS && scientificSpans(text).length >= 12;
   const chunks = splitScientificText(normalizeTranslationSource(text), denseWebParagraph ? Math.min(520, maxChars) : maxChars);
-  if (chunks.length === 1) {
-    return request(chunks[0]);
-  }
+  if (chunks.length === 1) return request(chunks[0], 0, 1);
 
-  const translated: string[] = [];
-  const tags = new Set<string>();
-  for (const chunk of chunks) {
-    const response = await request(chunk);
-    translated.push(response.text);
-    if (response.engineTag !== "scientific:preserved") tags.add(response.engineTag);
+  const translated: TranslationResponse[] = [];
+  const tags = ["scientific:preserved", ...getRoutedCacheTags(engine)];
+  let cursor = 0;
+  let stopped = false;
+  async function worker() {
+    try {
+      while (!stopped && cursor < chunks.length) {
+        const index = cursor++;
+        const chunk = chunks[index];
+        const invalid = (value: string) => !validScientificTranslation(chunk, value);
+        let cached: TranslationResponse | undefined;
+        for (const engineTag of tags) {
+          const text = loadCachedTranslation(itemKey, chunk, "chunk:" + engineTag, invalid);
+          if (text) {
+            cached = { text, engineTag };
+            break;
+          }
+        }
+        if (cached?.text) {
+          translated[index] = { text: cached.text, engineTag: cached.engineTag };
+          recordDiagnostic(engine, "cache", "hit");
+          continue;
+        }
+        recordDiagnostic(engine, "cache", "miss");
+        const response = await request(chunk, index, chunks.length);
+        translated[index] = response;
+        try { saveCachedTranslation(itemKey, chunk, response.text, "chunk:" + response.engineTag, invalid); }
+        catch (_) { Zotero.logError(new Error("译文分块缓存写入失败。")); }
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
   }
-  const result = translated.join(" ").trim();
+  const settled = await Promise.allSettled(Array.from({ length: parallel ? 2 : 1 }, () => worker()));
+  const failure = settled.find(result => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+
+  const result = translated.map(chunk => chunk.text).join(" ").trim();
   if (!validScientificTranslation(text, result)) throw new Error("合并译文未通过科学文本校验。");
-  return { text: result, engineTag: tags.size === 1 ? [...tags][0] : getMixedRouteCacheTag(engine) };
+  const providers = new Set(translated.map(chunk => chunk.engineTag).filter(tag => tag !== "scientific:preserved"));
+  return { text: result, engineTag: providers.size === 1 ? [...providers][0] : getMixedRouteCacheTag(engine) };
 }
 
 function getInternalReader(reader: any): any {
@@ -601,6 +668,7 @@ function collectParagraphs(
     const checkpointEntry = checkpoint.get(sourceText, value => validScientificTranslation(sourceText, value));
     const cached = checkpointEntry?.state === "done" ? undefined : loadRoutedCachedResponse(itemKey, sourceText, getEngine(), value => !validScientificTranslation(sourceText, value));
     if (cached) checkpoint.record(sourceText, { text: cached.text, tag: cached.engineTag });
+    recordDiagnostic(getEngine(), "cache", cached || checkpointEntry?.state === "done" ? "hit" : "miss");
     paragraphs.push({
       refPath,
       sourceText,
@@ -639,7 +707,20 @@ function renderTranslationBlock(doc: Document, paragraph: ReaderParagraph): void
   const display = paragraph.translation ? { state: "done", text: paragraph.translation }
     : paragraph.display || { state: "loading", text: "等待翻译…" };
   if (block.dataset.state !== display.state) block.dataset.state = display.state;
-  if (block.textContent !== display.text) block.textContent = display.text;
+  if (blockText.get(block) === display.text && Boolean(block.querySelector("button")) === Boolean(paragraph.retry)
+      && (!paragraph.translation || block.textContent === display.text)) return;
+  blockText.set(block, display.text);
+  block.textContent = display.text;
+  if (paragraph.retry) {
+    const retry = doc.createElement("button");
+    retry.type = "button";
+    retry.textContent = "重试本段";
+    retry.addEventListener("click", event => {
+      event.stopPropagation();
+      paragraph.retry?.();
+    });
+    block.append(" ", retry);
+  }
 }
 
 function clearTranslations(doc: Document): void {
@@ -692,7 +773,7 @@ function getViewportDistance(paragraph: ReaderParagraph, doc: Document): number 
     const viewportHeight = doc.defaultView?.innerHeight || 0;
     if (rect.bottom >= 0 && rect.top <= viewportHeight) return 0;
     if (rect.top > viewportHeight) return rect.top - viewportHeight;
-    return Math.abs(rect.bottom);
+    return Math.abs(rect.bottom) + viewportHeight / 4;
   } catch (_) {
     return Number.MAX_SAFE_INTEGER;
   }
@@ -717,20 +798,35 @@ async function translateParagraphs(
   const pendingIndexes = paragraphs
     .map((paragraph, index) => (paragraph.translation ? -1 : index))
     .filter((index) => index >= 0);
-  const viewportDistances = new Map(
-    pendingIndexes.map((index) => [index, getViewportDistance(paragraphs[index], doc)]),
-  );
-  pendingIndexes.sort(
-    (a, b) =>
-      (viewportDistances.get(a) ?? Number.MAX_SAFE_INTEGER) -
-      (viewportDistances.get(b) ?? Number.MAX_SAFE_INTEGER),
-  );
-
+  const documentOrder = pendingIndexes.slice();
+  const viewportDistances = new Map(pendingIndexes.map(index => [index, getViewportDistance(paragraphs[index], doc)]));
+  pendingIndexes.sort((a, b) => viewportDistances.get(a)! - viewportDistances.get(b)!);
   if (!pendingIndexes.length) { if (checkpoint.warning()) showError(reader, checkpoint.warning()); return; }
 
   const cancellation = getRunCancellation(reader, generation);
   const batches = prepareReadingBatches(pendingIndexes.map(index => paragraphs[index].sourceText),
-    engine, itemID, cancellation, rotate);
+    engine, itemID, cancellation, Boolean(rotate));
+  const window = doc.defaultView;
+  let dirty = false, dispatches = 0, oldest = 0;
+  const onScroll = () => { dirty = true; };
+  const onClose = () => cancellation.cancel();
+  window?.addEventListener("scroll", onScroll, true);
+  window?.addEventListener("resize", onScroll);
+  window?.addEventListener("pagehide", onClose);
+  function nextVisible(queued: number[]): number {
+    if (++dispatches % 8 === 0) {
+      while (oldest < documentOrder.length) {
+        const position = queued.indexOf(documentOrder[oldest++]);
+        if (position >= 0) return queued.splice(position, 1)[0];
+      }
+    }
+    if (dirty) {
+      const distances = new Map(queued.map(index => [index, getViewportDistance(paragraphs[index], doc)]));
+      queued.sort((a, b) => distances.get(a)! - distances.get(b)!);
+      dirty = false;
+    }
+    return queued.shift()!;
+  }
   const seen = new Set<string>();
   const duplicated = new Set<string>();
   for (const index of pendingIndexes) {
@@ -740,65 +836,114 @@ async function translateParagraphs(
   }
   seen.clear();
   const requests = new Map<string, Promise<TranslationResponse>>();
-  async function requestParagraph(text: string): Promise<TranslationResponse> {
-    const batch = batches.get(text);
-    const batched = batch && (await batch()).get(text);
+  const firstBudget = getParagraphTranslationBudget(engine);
+  const service = engine === "pdftranslate" ? getResolvedPDFTranslateService() : engine;
+  const retryBudget = getServiceDefinition(service)?.group === "free" ? FREE_RETRY_BUDGET_MS : firstBudget;
+  const retryEnds = new Map<number, number>();
+  const waitingForRetry = new Map<number, unknown>();
+  function status(paragraph: ReaderParagraph, text: string) {
+    if (!isCurrentRun(reader, generation, doc)) return;
+    paragraph.display = { state: "loading", text };
+    renderTranslationBlock(doc, paragraph);
+  }
+  function renderFailure(index: number, error: unknown) {
+    const paragraph = paragraphs[index];
+    const reason = error instanceof TranslationRouteError || error instanceof TranslationTimeoutError
+      ? error.message : "翻译失败。";
+    paragraph.display = { state: "error", text: reason };
+    renderTranslationBlock(doc, paragraph);
+  }
+  async function requestParagraph(paragraph: ReaderParagraph, deadline: number, retry: boolean): Promise<TranslationResponse> {
+    const text = paragraph.sourceText;
+    function progress(phase: RoutePhase, id: string, part = "") {
+      const service = getServiceDefinition(id)?.label || (id === "pdftranslate" ? "Translate for Zotero" : "Ollama");
+      const label = phase === "queued" ? "等待翻译服务…" : phase === "switch" ? "正在切换翻译引擎…"
+        : phase === "cooldown" ? "服务限流或冷却中…" : "正在翻译…";
+      status(paragraph, (retry ? "第 1 次补译 · " : "") + label + " " + service + part);
+    }
+    const batch = retry ? undefined : batches.get(text);
+    const batched = batch && (await batch(deadline, progress)).get(text);
+    remainingTranslationTime(deadline);
     if (batched) return batched;
-    return translateTextLimited(text, chunk => {
+    return translateTextLimited(text, (chunk, index, total) => {
       if (!isCurrentRun(reader, generation, doc)) throw new RunCancelledError();
       if (isManagedService(engine)) assertServiceConfigured(engine);
-      return translateTextRouted(chunk, itemID, engine, cancellation, false, rotate?.());
-    }, engine);
+      const part = total > 1 ? " · 分块 " + (index + 1) + "/" + total : "";
+      return translateTextRouted(chunk, itemID, engine, cancellation, false, rotate?.(), deadline,
+        (phase, id) => progress(phase, id, part));
+    }, engine, itemKey, concurrency > 1 && Boolean(rotate));
   }
-  const result = await runParagraphPass({
-    items: pendingIndexes,
-    concurrency,
-    maxConsecutiveFailures: maxErrors,
-    // A rejected paragraph is not evidence that other paragraphs cannot translate.
-    countsAsConsecutiveFailure: error => !(error instanceof TranslationRouteError &&
-      error.rejectedTranslation && !error.transportFailure),
-    shouldRetry: error => !(error instanceof TranslationRouteError && error.rejectedTranslationOnly),
-    cancelled: () => cancellation.cancelled || !isCurrentRun(reader, generation, doc),
-    isCancellation: error => isCancellationError(error) || isDeadObjectError(error),
-    translate: async paragraphIndex => {
-      const paragraph = paragraphs[paragraphIndex];
-      paragraph.display = { state: "loading", text: "正在翻译或补译…" };
-      renderTranslationBlock(doc, paragraph);
-      const source = paragraph.sourceText;
-      if (!duplicated.has(source)) return requestParagraph(source);
-      const existing = requests.get(source);
-      if (existing) return existing;
-      const request = requestParagraph(source);
-      requests.set(source, request);
-      try { return await request; }
-      catch (error) {
-        requests.delete(source);
-        throw error;
-      }
-    },
-    success: (paragraphIndex, response) => {
-      const paragraph = paragraphs[paragraphIndex];
-      paragraph.translation = response.text;
-      checkpoint.record(paragraph.sourceText, { text: response.text, tag: response.engineTag || engineTag });
-      try { saveCachedTranslation(itemKey, paragraph.sourceText, response.text, response.engineTag || engineTag,
-        value => !validScientificTranslation(paragraph.sourceText, value)); }
-      catch (_) { Zotero.logError(new Error("普通译文缓存写入失败，保留当前译文。")); }
-      renderTranslationBlock(doc, paragraph);
-    },
-    failure: (paragraphIndex, error) => {
-      const paragraph = paragraphs[paragraphIndex];
-      checkpoint.record(paragraph.sourceText);
-      const reason = error instanceof TranslationRouteError ? error.message : "翻译失败。";
-      paragraph.display = { state: "error", text: reason + "点击 🔄 补译。" };
-      renderTranslationBlock(doc, paragraph);
-    },
-  });
-  checkpoint.flush();
-  if (result.paused) markUnfinishedPaused(doc, paragraphs, "翻译服务连续失败，点击 🔄 补译。");
-  if (checkpoint.warning()) showError(reader, checkpoint.warning());
+
+  try {
+    const result = await runParagraphPass({
+      items: pendingIndexes,
+      concurrency,
+      prioritize: nextVisible,
+      retryWithoutSuccess: true,
+      maxConsecutiveFailures: maxErrors,
+      countsAsConsecutiveFailure: error => !(error instanceof TranslationTimeoutError ||
+        error instanceof TranslationRouteError && error.rejectedTranslation && !error.transportFailure),
+      shouldRetry: error => !(error instanceof TranslationRouteError && error.rejectedTranslationOnly),
+      cancelled: () => cancellation.cancelled || !isCurrentRun(reader, generation, doc),
+      isCancellation: error => isCancellationError(error) || isDeadObjectError(error),
+      translate: async (paragraphIndex, retry) => {
+        const paragraph = paragraphs[paragraphIndex];
+        waitingForRetry.delete(paragraphIndex);
+        const now = Date.now();
+        if (!retry) retryEnds.set(paragraphIndex, now + firstBudget + retryBudget);
+        const deadline = retry ? Math.min(now + retryBudget, retryEnds.get(paragraphIndex)!) : now + firstBudget;
+        status(paragraph, retry ? "正在补译… 第 1 次重试" : "等待翻译…");
+        const source = paragraph.sourceText;
+        let request = requests.get(source);
+        try {
+          remainingTranslationTime(deadline);
+          if (!request) {
+            request = requestParagraph(paragraph, deadline, retry);
+            if (duplicated.has(source)) requests.set(source, request);
+          }
+          const translated = await request;
+          remainingTranslationTime(deadline);
+          recordDiagnostic(engine, "paragraph", "success", undefined, retry ? 1 : 0, Date.now() - now);
+          return translated;
+        } catch (error) {
+          if (requests.get(source) === request) requests.delete(source);
+          recordDiagnostic(engine, "paragraph", error instanceof TranslationTimeoutError ? "timeout"
+            : isCancellationError(error) ? "cancelled" : "failure", undefined, retry ? 1 : 0, Date.now() - now);
+          throw error;
+        }
+      },
+      success: (paragraphIndex, response) => {
+        const paragraph = paragraphs[paragraphIndex];
+        paragraph.translation = response.text;
+        checkpoint.record(paragraph.sourceText, { text: response.text, tag: response.engineTag || engineTag });
+        try { saveCachedTranslation(itemKey, paragraph.sourceText, response.text, response.engineTag || engineTag,
+          value => !validScientificTranslation(paragraph.sourceText, value)); }
+        catch (_) { Zotero.logError(new Error("普通译文缓存写入失败，保留当前译文。")); }
+        renderTranslationBlock(doc, paragraph);
+      },
+      failure: (paragraphIndex, error, willRetry) => {
+        checkpoint.record(paragraphs[paragraphIndex].sourceText);
+        if (willRetry) {
+          waitingForRetry.set(paragraphIndex, error);
+          status(paragraphs[paragraphIndex], error instanceof TranslationTimeoutError
+            ? "翻译超时，已加入补译队列" : "本段未完成，等待补译…");
+        } else renderFailure(paragraphIndex, error);
+      },
+    });
+    for (const [index, error] of waitingForRetry) renderFailure(index, error);
+    checkpoint.flush();
+    if (result.paused) markUnfinishedPaused(doc, paragraphs, "翻译服务连续失败，点击 🔄 补译。");
+    if (checkpoint.warning()) showError(reader, checkpoint.warning());
+  } finally {
+    try {
+      window?.removeEventListener("scroll", onScroll, true);
+      window?.removeEventListener("resize", onScroll);
+      window?.removeEventListener("pagehide", onClose);
+    } catch (_) { /* The reader iframe may already be gone. */ }
+  }
 }
 
-async function prepareAndRun(reader: any, refresh: boolean): Promise<void> {
+async function prepareAndRun(reader: any, refresh: boolean, retryParagraph?: ReaderParagraph): Promise<void> {
   const generation = nextGeneration(reader);
   let root: HTMLElement | null = null;
   let doc: Document | undefined;
@@ -835,7 +980,13 @@ async function prepareAndRun(reader: any, refresh: boolean): Promise<void> {
     const readingContent = doc.querySelector("#sdt-content");
     if (readingContent) registerGraphicalAbstractCrops(getActiveSDTView(reader), readingContent);
     const collected = collectParagraphs(doc, itemKey, getSDTStructure(reader), checkpoint);
-    paragraphs = collected.paragraphs;
+    if (retryParagraph) {
+      const match = collected.paragraphs.find(paragraph => paragraph.refPath === retryParagraph.refPath &&
+        paragraph.sourceText === retryParagraph.sourceText);
+      if (!match) return;
+      Object.assign(retryParagraph, match, { retry: undefined, display: undefined });
+      paragraphs = [retryParagraph];
+    } else paragraphs = collected.paragraphs;
     if (!paragraphs.length && collected.excluded) {
       showError(reader, "当前翻译范围内没有可翻译的段落。");
       return;
@@ -854,9 +1005,9 @@ async function prepareAndRun(reader: any, refresh: boolean): Promise<void> {
         }
       }
     };
-    observeReadingLayout(getActiveSDTView(reader), doc, reader, reconcile);
+    if (!retryParagraph) observeReadingLayout(getActiveSDTView(reader), doc, reader, reconcile);
     for (const paragraph of paragraphs) if (paragraph.translation) renderTranslationBlock(doc, paragraph);
-    root.dataset.bilingualReaderTranslationTotal = String(paragraphs.length);
+    if (!retryParagraph) root.dataset.bilingualReaderTranslationTotal = String(paragraphs.length);
 
     root.dataset.bilingualReaderRunning = "true";
     await translateParagraphs(reader, doc, itemID, itemKey, paragraphs, generation, engine, engineTag, checkpoint);
@@ -882,8 +1033,20 @@ async function prepareAndRun(reader: any, refresh: boolean): Promise<void> {
       finishRun(reader, generation);
       try {
         if (root) delete root.dataset.bilingualReaderRunning;
-        if (doc) markUnfinishedPaused(doc, paragraphs.filter(paragraph => paragraph.display?.state !== "paused"),
-          "本段翻译未完成，点击 🔄 补译。");
+        if (doc) {
+          markUnfinishedPaused(doc, paragraphs.filter(paragraph => paragraph.display?.state !== "paused"),
+            "本段翻译已暂停。");
+          for (const paragraph of paragraphs) {
+            if (!paragraph.block || paragraph.translation) continue;
+            paragraph.retry = () => {
+              if (runStates.get(reader)?.running || getSDTDocument(reader) !== doc) return;
+              paragraph.retry = undefined;
+              renderTranslationBlock(doc, paragraph);
+              void prepareAndRun(reader, false, paragraph);
+            };
+            renderTranslationBlock(doc, paragraph);
+          }
+        }
       } catch (_) {
         // Zotero can destroy the reading document while a request is pending.
       }

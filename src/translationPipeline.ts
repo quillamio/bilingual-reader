@@ -75,6 +75,12 @@ export function buildBatchPayload(items: BatchInput[]): string {
  * back to individual requests instead of displaying misaligned translations.
  */
 export function parseBatchResult(result: string, expectedCount: number): string[] | null {
+  const parsed = parsePartialBatchResult(result, expectedCount);
+  return parsed?.every(Boolean) ? parsed : null;
+}
+
+/** Preserve empty slots only when every ordered boundary can still be verified. */
+export function parsePartialBatchResult(result: string, expectedCount: number): string[] | null {
   if (expectedCount < 1) return [];
 
   const markerPattern = /\[\[\s*BRSEG[_\s-]*(\d{4})\s*\]\]/giu;
@@ -90,7 +96,6 @@ export function parseBatchResult(result: string, expectedCount: number): string[
     const start = match.index + match[0].length;
     const end = matches[index + 1]?.index ?? result.length;
     const translation = result.slice(start, end).trim();
-    if (!translation) return null;
     translations.push(translation);
   }
   return translations;

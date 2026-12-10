@@ -76,15 +76,17 @@ export class TranslationCheckpoint {
 }
 export interface ParagraphPassOptions<T, R> {
   items: T[];
-  translate: (item: T) => Promise<R>;
+  translate: (item: T, retry: boolean) => Promise<R>;
   success: (item: T, result: R) => void;
-  failure: (item: T, error: unknown) => void;
+  failure: (item: T, error: unknown, willRetry: boolean) => void;
   cancelled: () => boolean;
   isCancellation: (error: unknown) => boolean;
   maxConsecutiveFailures: number;
   countsAsConsecutiveFailure?: (error: unknown) => boolean;
   shouldRetry?: (error: unknown) => boolean;
   concurrency?: number;
+  prioritize?: (queued: T[]) => T;
+  retryWithoutSuccess?: boolean;
   progress?: (done: number, total: number, failed: number, paused: boolean) => void;
 }
 /** Failed items are retried once only if other items succeeded and the failure budget was not exhausted. */
@@ -94,20 +96,20 @@ export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>
   const retryable = new Set<T>();
   const check = () => { if (options.cancelled()) throw new Error("翻译任务已取消。"); };
   const report = () => options.progress?.(done, options.items.length, failed.size, paused);
-  async function pass(items: T[]): Promise<void> {
-    let cursor = 0;
+  async function pass(items: T[], retry: boolean): Promise<void> {
+    const queued = items.slice();
     async function worker(): Promise<void> {
       while (!paused && !options.cancelled()) {
-        const index = cursor++;
-        if (index >= items.length) return;
-        const item = items[index];
+        if (!queued.length) return;
+        const item = !retry && options.prioritize ? options.prioritize(queued) : queued.shift()!;
         let result: R;
-        try { result = await options.translate(item); }
+        try { result = await options.translate(item, retry); }
         catch (error) {
           if (options.cancelled() || options.isCancellation(error)) throw error;
           failed.add(item);
-          if (options.shouldRetry?.(error) !== false) retryable.add(item);
-          options.failure(item, error);
+          const willRetry = !retry && options.shouldRetry?.(error) !== false;
+          if (willRetry) retryable.add(item);
+          options.failure(item, error, willRetry);
           if (options.countsAsConsecutiveFailure?.(error) === false) streak = 0;
           else if (++streak >= Math.max(1, options.maxConsecutiveFailures)) paused = true;
           report(); continue;
@@ -125,8 +127,8 @@ export async function runParagraphPass<T, R>(options: ParagraphPassOptions<T, R>
     check();
   }
   check(); report();
-  await pass(options.items);
-  if (!paused && done > 0 && retryable.size) await pass([...retryable]);
+  await pass(options.items, false);
+  if (!paused && (done > 0 || options.retryWithoutSuccess) && retryable.size) await pass([...retryable], true);
   report();
   return { done, failed: failed.size, pending: options.items.length - done - failed.size, paused };
 }

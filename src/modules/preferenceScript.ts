@@ -47,6 +47,7 @@ import { getCloudKey, setCloudKey } from "../pdfCloudParsers";
 import { checkBelinConnection } from "../belinDocClient";
 import { checkPaddleConnection } from "../paddleOCRClient";
 
+import { getDiagnosticReport } from "../taskDiagnostics";
 import {
   DEFAULT_APPEARANCE, getTranslationAppearance, registerAppearanceStyle, setTranslationAppearance,
   type TranslationAppearance,
@@ -394,15 +395,19 @@ function bindTranslationAppearance(doc: Document): void {
   const controls = [
     ["preset", "preset"], ["font", "font"], ["size", "size"], ["lineHeight", "line-height"],
     ["accent", "accent"], ["color", "color"], ["customColor", "custom-color"], ["bold", "bold"],
+    ["italic", "italic"], ["background", "background"], ["opacity", "opacity"],
+    ["before", "before"], ["after", "after"], ["localFont", "local-font"],
   ] as const;
   const sync = () => {
     const value = getTranslationAppearance();
     for (const [key, id] of controls) {
       const control = getElement<HTMLInputElement | HTMLSelectElement>(doc, "br-appearance-" + id);
       if (!control) continue;
-      if (key === "customColor" || key === "bold") (control as HTMLInputElement).checked = value[key];
+      if (key === "customColor" || key === "bold" || key === "italic") (control as HTMLInputElement).checked = value[key];
       else control.value = String(value[key]);
       if (key === "color") control.disabled = !value.customColor;
+      if (key === "localFont") control.disabled = value.font !== "custom";
+      if (key === "background" || key === "opacity") control.disabled = value.preset !== "highlight";
     }
   };
   sync();
@@ -411,8 +416,8 @@ function bindTranslationAppearance(doc: Document): void {
     onPreferenceEdit(control, input => {
       const next = getTranslationAppearance();
       let value: string | number | boolean = input.value;
-      if (key === "customColor" || key === "bold") value = (input as HTMLInputElement).checked;
-      if (key === "size" || key === "lineHeight") {
+      if (key === "customColor" || key === "bold" || key === "italic") value = (input as HTMLInputElement).checked;
+      if (key === "size" || key === "lineHeight" || key === "opacity" || key === "before" || key === "after") {
         if (!input.validity.valid || !Number.isFinite((input as HTMLInputElement).valueAsNumber)) {
           throw new Error("请输入有效范围内的数值。");
         }
@@ -420,7 +425,7 @@ function bindTranslationAppearance(doc: Document): void {
       }
       setTranslationAppearance({ ...next, [key]: value } as TranslationAppearance);
       sync();
-    }, key === "accent" || key === "color");
+    }, key === "accent" || key === "color" || key === "background");
   }
   getElement<HTMLButtonElement>(doc, "br-appearance-reset")?.addEventListener("click", () => {
     setTranslationAppearance(DEFAULT_APPEARANCE);
@@ -435,6 +440,11 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
   root.dataset.initialized = "true";
 
   bindTranslationAppearance(doc);
+  getElement<HTMLButtonElement>(doc, "br-copy-diagnostics")?.addEventListener("click", () => {
+    Zotero.Utilities.Internal.copyTextToClipboard(getDiagnosticReport());
+    const status = getElement<HTMLElement>(doc, "br-diagnostics-status");
+    if (status) status.textContent = "已复制";
+  });
   renderServiceSelector(doc);
   const engine = getElement<HTMLSelectElement>(doc, "bilingualreader-engine");
   if (engine) engine.value = getEngine();

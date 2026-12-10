@@ -6,7 +6,8 @@ import { isDeepLVersionNotice } from "./scientificText";
  */
 import { getServiceSetting, assertServiceConfigured, isManagedService } from "./serviceCatalog";
 import { getRequestTimeoutMs } from "./settings";
-import { translationHTTPError, TranslationHTTPError, TranslationServiceNotice } from "./translationRouter";
+import { requestTranslationHTTP } from "./translationHTTP";
+import { translationHTTPError, TranslationHTTPError, TranslationServiceNotice, TranslationCancelledError, TranslationTimeoutError, type TranslationRequestControl } from "./translationRouter";
 import { isBuiltInEngine, translateWithBuiltIn } from "./builtInTranslationServices";
 import { translateSignedService } from "./signedTranslationServices";
 import { translateEncryptedWebService } from "./encryptedWebTranslation";
@@ -32,6 +33,7 @@ function ensureText(value: unknown, label: string): string {
   return value.trim();
 }
 async function fetchTranslation(
+  control: TranslationRequestControl | undefined,
   method: "POST" | "GET",
   url: string,
   data?: unknown,
@@ -47,7 +49,7 @@ async function fetchTranslation(
       debug: false,
     };
     if (data !== undefined) options.body = typeof data === "string" ? data : JSON.stringify(data);
-    const xhr = await Zotero.HTTP.request(method, url, options);
+    const xhr = await requestTranslationHTTP(method, url, options, control);
     if (xhr?.status !== 200) throw translationHTTPError(xhr) || new Error("翻译服务请求失败。");
     if (typeof xhr.response === "string" && responseType === "json") {
       try { return JSON.parse(xhr.response); } catch (_) {
@@ -56,12 +58,19 @@ async function fetchTranslation(
     }
     return xhr.response;
   } catch (error: any) {
+    if (error instanceof TranslationTimeoutError || error instanceof TranslationCancelledError) throw error;
     // Never display URL bodies containing credential/query text or supplied PDF content.
     throw translationHTTPError(error) || new Error("翻译服务请求失败（网络或服务端错误）。");
   }
 }
-function post(url: string, body: unknown, headers: Headers = {}): Promise<any> {
-  return fetchTranslation("POST", url, body, { "Content-Type": "application/json", ...headers });
+type NativeRequest = ReturnType<typeof createNativeRequest>;
+function createNativeRequest(control?: TranslationRequestControl) {
+  const request = fetchTranslation.bind(undefined, control);
+  return {
+    request,
+    post: (url: string, body: unknown, headers: Headers = {}) =>
+      request("POST", url, body, { "Content-Type": "application/json", ...headers }),
+  };
 }
 function promptFor(text: string, id: string): { system: string; user: string } {
   const system = setting(id, "prompt") ||
@@ -84,7 +93,7 @@ function nllbLang(code: string): string {
 function joinURL(base: string, path: string): string {
   return base.replace(/\/+$/, "") + path;
 }
-async function memoryTranslate(text: string): Promise<string> {
+async function memoryTranslate(text: string, { request }: NativeRequest): Promise<string> {
   // Public MyMemory endpoint has an individual request length limit.
   const chunks: string[] = [];
   let remaining = text;
@@ -102,7 +111,7 @@ async function memoryTranslate(text: string): Promise<string> {
   for (const chunk of chunks) {
     const query = new URLSearchParams({ q: chunk, langpair: "en|zh-CN" });
     if (email) query.set("de", email);
-    const response = await fetchTranslation(
+    const response = await request(
       "GET", "https://api.mymemory.translated.net/get?" + query.toString(),
     );
     const status = Number(response?.responseStatus);
@@ -112,7 +121,7 @@ async function memoryTranslate(text: string): Promise<string> {
   return out.join(" ");
 }
 
-async function gptTranslate(text: string, id: string): Promise<string> {
+async function gptTranslate(text: string, id: string, { post }: NativeRequest): Promise<string> {
   const isGLM = id === "glm47flash";
   const url = isGLM
     ? "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -144,7 +153,8 @@ async function gptTranslate(text: string, id: string): Promise<string> {
   return ensureText(response?.choices?.[0]?.message?.content, "OpenAI 兼容服务");
 }
 
-async function translateSingle(text: string, id: string): Promise<string> {
+async function translateSingle(text: string, id: string, transport: NativeRequest): Promise<string> {
+  const { request, post } = transport;
   const secret = setting(id, "secret");
   const q = encodeURIComponent(text);
   const fr = "en";
@@ -152,7 +162,7 @@ async function translateSingle(text: string, id: string): Promise<string> {
   switch (id) {
     case "youdao": {
       const body = new URLSearchParams({ from: fr, to: "zh-CHS", q: text }).toString();
-      const res = await fetchTranslation("POST", "https://aidemo.youdao.com/trans", body,
+      const res = await request("POST", "https://aidemo.youdao.com/trans", body,
         { "Content-Type": "application/x-www-form-urlencoded" });
       if (res.errorCode && String(res.errorCode) !== "0") throw new Error("有道接口返回错误代码。");
       return ensureText(res?.translation?.join("\n"), "有道翻译");
@@ -177,9 +187,9 @@ async function translateSingle(text: string, id: string): Promise<string> {
       });
       return ensureText(res?.auto_translation?.join("\n"), "腾讯 Transmart");
     }
-    case "mymemory": return memoryTranslate(text);
+    case "mymemory": return memoryTranslate(text, transport);
     case "cnki": case "iciba":
-      return translateEncryptedWebService(text, id, fetchTranslation);
+      return translateEncryptedWebService(text, id, request);
     case "deeplx": {
       const requestID = 1000 * (Math.floor(Math.random() * 99999) + 8300000) + 1;
       const res = await post(
@@ -215,7 +225,7 @@ async function translateSingle(text: string, id: string): Promise<string> {
         query.set("needIntervene", "1");
       }
       const action = id === "baidufield" ? "fieldtranslate" : "translate";
-      const res = await fetchTranslation("GET",
+      const res = await request("GET",
         "https://api.fanyi.baidu.com/api/trans/vip/" + action + "?" + query.toString());
       if (res?.error_code) throw new Error("百度翻译服务错误代码：" + String(res.error_code));
       return ensureText(res?.trans_result?.map((r: any) => r.dst)?.join(""), "百度翻译");
@@ -246,7 +256,7 @@ async function translateSingle(text: string, id: string): Promise<string> {
       return ensureText(res?.[0]?.translations?.[0]?.text, "Microsoft Translator");
     }
     case "openai": case "customgpt1": case "customgpt2": case "customgpt3":
-    case "azuregpt": case "glm47flash": case "siliconflow": case "openrouter": return gptTranslate(text, id);
+    case "azuregpt": case "glm47flash": case "siliconflow": case "openrouter": return gptTranslate(text, id, transport);
     case "googlecloud": {
       const response = await post("https://translation.googleapis.com/language/translate/v2",
         { q: text, source: "en", target: "zh-CN", format: "text" }, { "X-Goog-Api-Key": secret });
@@ -342,19 +352,19 @@ async function translateSingle(text: string, id: string): Promise<string> {
       const query = new URLSearchParams({
         text, source: nllbLang("en"), target: nllbLang("zh-CN"),
       });
-      const res = await fetchTranslation("GET",
+      const res = await request("GET",
         joinURL(setting(id, "endpoint"), "/api/v4/translator") + "?" + query.toString());
       return ensureText(res?.result, "NLLB API");
     }
-    default: return translateSignedService(text, id, fetchTranslation);
+    default: return translateSignedService(text, id, request);
   }
 }
 
 /** This path never calls Zotero.PDFTranslate or accesses another add-on. */
-export async function translateNativeParagraph(text: string, id: string): Promise<string> {
+export async function translateNativeParagraph(text: string, id: string, control?: TranslationRequestControl): Promise<string> {
   if (!isManagedService(id)) throw new Error("未知的翻译引擎：" + id);
   if (!text.trim()) throw new Error("待翻译文本为空。");
   assertServiceConfigured(id);
-  if (isBuiltInEngine(id)) return translateWithBuiltIn(text, id);
-  return ensureText(await translateSingle(text, id), id);
+  if (isBuiltInEngine(id)) return translateWithBuiltIn(text, id, control);
+  return ensureText(await translateSingle(text, id, createNativeRequest(control)), id);
 }

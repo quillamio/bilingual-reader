@@ -5,6 +5,7 @@ import {
   buildBatchPayload,
   packBatchItems,
   parseBatchResult,
+  parsePartialBatchResult,
   splitTextForRequest,
 } from "../src/translationPipeline.ts";
 import { CancellationToken } from "../src/cancellationToken.ts";
@@ -65,4 +66,11 @@ test("cancellation listeners run once and can be detached", () => {
   assert.equal(token.cancelled, true);
   assert.equal(activeCalls, 1);
   assert.equal(detachedCalls, 0);
+});
+
+test("partial batch retains empty slots only with verified boundaries", () => {
+  const partial = "[[BRSEG_0000]] 甲\n[[BRSEG_0001]]\n[[BRSEG_0002]] 丙";
+  assert.equal(parseBatchResult(partial, 3), null);
+  assert.deepEqual(parsePartialBatchResult(partial, 3), ["甲", "", "丙"]);
+  assert.equal(parsePartialBatchResult(partial.replace("[[BRSEG_0001]]", ""), 3), null);
 });

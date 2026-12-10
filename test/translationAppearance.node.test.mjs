@@ -41,3 +41,15 @@ test('style changes update all connected views, persist, and skip detached views
     assert.match(reader.textContent, /border-inline-start/);
   } finally { cleanupAppearanceStyles(); delete globalThis.Zotero; }
 });
+
+test("custom local fonts, spacing and background are safe and backward compatible", () => {
+  const css = appearanceCSS(".zh", {
+    preset: "highlight", accent: "#123456", opacity: 40, font: "custom", localFont: "思源黑体",
+    before: 90, after: 140, italic: true,
+  });
+  assert.match(css, /font-family:"思源黑体", system-ui/);
+  assert.match(css, /margin-block:0.9em 1.4em/);
+  assert.match(css, /font-style:italic/);
+  assert.match(css, /#123456 40%/);
+  assert.equal(normalizeAppearance({ localFont: 'Name";color:red' }).localFont, "");
+});
