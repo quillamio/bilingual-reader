@@ -613,8 +613,10 @@ ${error?.stack || ""}`);
         ["pdftranslate", "bing", "google", "tencenttransmart", "youdao", "huoshanweb", "mymemory"]);
       assert.deepEqual(getRouteEngines("bing").slice(0, 2), ["bing", "google"]);
       assert.deepEqual(getRouteEngines("ollama"), ["ollama"]);
-      values.set(keys[2], "glm47flash");
-      assert.deepEqual(getRouteEngines("pdftranslate"), ["pdftranslate"]);
+      for (const service of ["glm47flash", "custom-local", ""]) {
+        values.set(keys[2], service);
+        assert.deepEqual(getRouteEngines("pdftranslate"), ["pdftranslate"]);
+      }
     } finally {
       Zotero.Prefs.get = original;
     }

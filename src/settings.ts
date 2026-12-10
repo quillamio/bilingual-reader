@@ -236,10 +236,8 @@ export function migrateLegacyPreferences(): void {
 
 export function getRouteEngines(primary: string): string[] {
   const resolved = primary === "pdftranslate" ? getResolvedPDFTranslateService() : primary;
-  const service = getServiceDefinition(resolved);
-  if (primary !== "pdftranslate" ? service?.group !== "free" : service && service.group !== "free") {
-    return [primary];
-  }
+  // An unknown third-party provider may be a private or local model.
+  if (getServiceDefinition(resolved)?.group !== "free") return [primary];
   return [...new Set([primary, ...normalizeFallbackOrder(DEFAULT_FALLBACK_ORDER)])];
 }
 export function getRouteProviderGroup(engine: string): string {
