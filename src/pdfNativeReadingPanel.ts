@@ -5,6 +5,8 @@ import { readOriginalAttachment } from "./pdfVectorExport";
 import { translateNativeDocument } from "./pdfNativeExport";
 import { describePDFParser, withoutBibliography, type NativeDocument } from "./pdfNativeModel";
 import { getTranslateAllPages, getTranslationPageCount } from "./settings";
+import { CancellationToken } from "./cancellationToken";
+import { registerAppearanceStyle } from "./translationAppearance";
 
 export interface MinerUReadingResult {
   document: NativeDocument;
@@ -14,6 +16,8 @@ export interface MinerUReadingResult {
 interface PanelSession {
   host: HTMLElement;
   closed: boolean;
+  cancel: CancellationToken;
+  disposeAppearance: () => void;
   result?: MinerUReadingResult;
 }
 const panels = new WeakMap<object, PanelSession>();
@@ -30,6 +34,7 @@ function createPanel(doc: Document, onClose: () => void): {
   host: HTMLElement;
   body: HTMLElement;
   status: HTMLElement;
+  disposeAppearance: () => void;
 } {
   const host = doc.createElement("aside") as HTMLElement;
   host.className = "bilingual-reader-mineru-reading";
@@ -49,7 +54,6 @@ function createPanel(doc: Document, onClose: () => void): {
     ".page h4{display:flex;justify-content:space-between;align-items:center;margin:0 0 12px;font-size:13px}",
     ".unit{margin-bottom:10px}",
     ".en{white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 4px}",
-    ".zh{border-left:3px solid #c7354a;padding:2px 8px;margin:0 0 6px;white-space:pre-wrap;overflow-wrap:anywhere}",
   ].join("\n");
   const header = doc.createElement("div"); header.className = "head";
   const title = doc.createElement("strong"); title.textContent = "MinerU 上下对照";
@@ -63,7 +67,10 @@ function createPanel(doc: Document, onClose: () => void): {
   const root = doc.body || doc.documentElement;
   if (!root) throw new Error("PDF viewer document has no root element.");
   root.append(host);
-  return { host, body, status };
+  const appearance = doc.createElement("style");
+  shadow.append(appearance);
+  const disposeAppearance = registerAppearanceStyle(appearance, ".zh");
+  return { host, body, status, disposeAppearance };
 }
 
 function paintParagraphs(
@@ -106,7 +113,7 @@ export async function openMinerUReadingFallback(reader: any): Promise<void> {
   const doc = reader._iframeWindow?.document as Document | undefined;
   if (!doc?.body) throw new Error("无法打开 MinerU 双语阅读页。");
   const ui = createPanel(doc, () => cleanupNativeReadingPanel(reader));
-  const session: PanelSession = { host: ui.host, closed: false };
+  const session: PanelSession = { host: ui.host, closed: false, cancel: new CancellationToken(), disposeAppearance: ui.disposeAppearance };
   panels.set(reader, session);
   try {
     const attachment = Zotero.Items.get(Number(reader.itemID || 0));
@@ -127,7 +134,7 @@ export async function openMinerUReadingFallback(reader: any): Promise<void> {
       (done, total, status) => {
         if (!session.closed) ui.status.textContent = parserStatus + " · 翻译 " + done + "/" + total + (status || "");
       },
-      () => session.closed,
+      () => session.closed, undefined, undefined, session.cancel,
     );
     if (session.closed) return;
     session.result = { document: parsed, translations };
@@ -147,6 +154,8 @@ export function cleanupNativeReadingPanel(reader: object): void {
   const session = panels.get(reader);
   if (!session) return;
   session.closed = true;
+  session.cancel.cancel();
+  session.disposeAppearance();
   session.host.remove();
   panels.delete(reader);
 }

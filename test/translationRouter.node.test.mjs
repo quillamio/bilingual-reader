@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TranslationRouter, TranslationHTTPError, TranslationServiceNotice, TranslationCancelledError, parseRetryAfter, translationHTTPError, normalizeFallbackOrder, providerGroup } from "../src/translationRouter.ts";
+import { TranslationRouter, TranslationHTTPError, TranslationServiceNotice, TranslationCancelledError, TranslationTimeoutError, parseRetryAfter, translationHTTPError, normalizeFallbackOrder, providerGroup } from "../src/translationRouter.ts";
 const engines = (...ids) => ids.map(id => ({ id, group: providerGroup(id), gapMs: 0 }));
 const run = (router, ids, request, extra = {}) => router.translate({ engines: engines(...ids), timeoutMs: 150, request, validate: value => Boolean(value), ...extra });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -158,4 +158,77 @@ test("a provider version notice cools that provider immediately and uses the nex
   assert.equal(await run(router, ["deeplx", "bing"], request), "有效译文");
   assert.equal(await run(router, ["deeplx", "bing"], request), "有效译文");
   assert.deepEqual(calls, ["deeplx", "bing", "bing"]);
+});
+
+test("a paragraph deadline caps queueing and serial engine fallback", async () => {
+  const router = new TranslationRouter(1, 25, 25);
+  const calls = [];
+  const held = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const current = run(router, ["google"], async () => {
+    started.resolve();
+    return held.promise;
+  }, { timeoutMs: 1000 });
+  await started.promise;
+  try {
+    const deadline = Date.now() + 70;
+    await assert.rejects(run(router, ["google", "bing", "youdao"], (id, control) => {
+      calls.push(id);
+      assert.ok(control.deadline <= deadline);
+      return new Promise(() => {});
+    }, {
+      deadline,
+      engines: engines("google", "bing", "youdao").map(engine => ({ ...engine, timeoutMs: 45 })),
+    }), TranslationTimeoutError);
+    assert.deepEqual(calls, ["bing"]);
+  } finally {
+    held.resolve("主请求译文");
+    await current;
+  }
+});
+
+test("request token aborts real transport on timeout and the lane recovers", async () => {
+  const router = new TranslationRouter(1, 10, 10);
+  let aborts = 0;
+  const { requestTranslationHTTP } = await import("../src/translationHTTP.ts");
+  globalThis.Zotero = { HTTP: { request(_method, _url, { cancellerReceiver, timeout }) {
+    assert.ok(timeout > 0 && timeout <= 35);
+    return new Promise((_, reject) => {
+      cancellerReceiver(() => {
+        aborts++;
+        reject(new Error("Request cancelled"));
+      });
+    });
+  } } };
+  try {
+    await assert.rejects(run(router, ["google"], (_, control) =>
+      requestTranslationHTTP("GET", "https://example.test/", {}, control), { timeoutMs: 35 }), /超时/);
+    assert.equal(aborts, 1);
+    await sleep(20);
+    assert.equal(await run(router, ["google"], async () => "恢复后的译文"), "恢复后的译文");
+  } finally {
+    delete globalThis.Zotero;
+  }
+});
+
+test("global request capacity applies across provider lanes", async () => {
+  const router = new TranslationRouter(1, 10, 10, () => 2);
+  let active = 0, peak = 0;
+  await Promise.all(["google", "bing", "youdao", "cnki", "iciba"].map(id =>
+    run(router, [id], async () => {
+      peak = Math.max(peak, ++active);
+      await sleep(12);
+      active--;
+      return "译文";
+    }, { timeoutMs: 500 })));
+  assert.equal(peak, 2);
+});
+
+test("adaptive selection favors healthy available lanes", async () => {
+  const router = new TranslationRouter(1, 10, 10);
+  await run(router, ["bing"], async () => "译文");
+  await run(router, ["google"], async () => { await sleep(20); return "译文"; });
+  assert.equal(router.prioritize(engines("google", "bing"))[0].id, "bing");
+  await assert.rejects(run(router, ["bing"], async () => { throw new TranslationHTTPError(429, 1000); }));
+  assert.equal(router.prioritize(engines("bing", "google"))[0].id, "google");
 });

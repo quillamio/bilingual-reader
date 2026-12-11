@@ -5,6 +5,7 @@ import { registerPrefsScripts } from "./modules/preferenceScript";
 import { migrateLegacyPreferences } from "./settings";
 import { flushTranslationCacheIndex } from "./translationCache";
 import { cleanupAllReadingLayouts } from "./readingLayout";
+import { cleanupAppearanceStyles } from "./translationAppearance";
 
 async function registerPreferencesPane(): Promise<void> {
   await Zotero.PreferencePanes.register({
@@ -73,6 +74,7 @@ async function onMainWindowUnload(_win: Window): Promise<void> {
 function onShutdown(): void {
   unregisterReaderToolbar();
   cleanupAllReadingLayouts();
+  cleanupAppearanceStyles();
   flushTranslationCacheIndex();
   ztoolkit.unregisterAll();
   addon.data.dialog?.window?.close();

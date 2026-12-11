@@ -8,7 +8,8 @@
  * paid APIs. They may rate-limit, change, or become unavailable.
  */
 import { getRequestTimeoutMs } from "./settings";
-import { translationHTTPError, TranslationHTTPError } from "./translationRouter";
+import { requestTranslationHTTP } from "./translationHTTP";
+import { translationHTTPError, TranslationHTTPError, TranslationTimeoutError, TranslationCancelledError, type TranslationRequestControl } from "./translationRouter";
 
 export type BuiltInTranslationEngine = "google" | "googleapi" | "bing";
 
@@ -83,6 +84,7 @@ function googleToken(value: string): string {
 async function translateWithGoogle(
   text: string,
   engine: "google" | "googleapi",
+  control?: TranslationRequestControl,
 ): Promise<string> {
   const origin =
     engine === "google" ? "https://translate.google.com" : "https://translate.googleapis.com";
@@ -96,14 +98,15 @@ async function translateWithGoogle(
     q: text,
   });
   try {
-    const xhr = await Zotero.HTTP.request(
+    const xhr = await requestTranslationHTTP(
       "GET",
       `${origin}/translate_a/single?${query.toString()}`,
-      { responseType: "json", timeout: getRequestTimeoutMs(), errorDelayMax: 0 },
+      { responseType: "json", timeout: getRequestTimeoutMs(), errorDelayMax: 0 }, control,
     );
     if (xhr?.status !== 200) throw translationHTTPError(xhr) || new Error("Google 翻译请求失败。");
     return parseGoogleTranslation(xhr.response);
   } catch (error) {
+    if (error instanceof TranslationTimeoutError || error instanceof TranslationCancelledError) throw error;
     const http = translationHTTPError(error);
     if (http) throw http;
     if (/429|rate.limit|too many requests/iu.test(String(error))) throw new TranslationHTTPError(429);
@@ -111,29 +114,41 @@ async function translateWithGoogle(
   }
 }
 
-async function translateWithBing(text: string): Promise<string> {
+async function translateWithBing(text: string, control?: TranslationRequestControl): Promise<string> {
+  return parseBingTranslation(await requestBing([text], control));
+}
+export async function translateBingBatch(texts: string[], control: TranslationRequestControl): Promise<(string | undefined)[]> {
+  const rows = asJSON(await requestBing(texts, control));
+  if (!Array.isArray(rows) || rows.length !== texts.length) throw new Error("Bing 批量响应无法对应原段落。");
+  return rows.map(row => {
+    const text = row?.translations?.[0]?.text;
+    return typeof text === "string" && text.trim() ? text.trim() : undefined;
+  });
+}
+async function requestBing(texts: string[], control?: TranslationRequestControl): Promise<unknown> {
   const url =
     "https://edge.microsoft.com/translate/translatetext?from=en&to=zh-CN&isEnterpriseClient=false";
-  const xhr = await Zotero.HTTP.request("POST", url, {
+  const xhr = await requestTranslationHTTP("POST", url, {
     headers: {
       "Content-Type": "application/json",
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36 Edg/113.0.1774.42",
     },
-    body: JSON.stringify([text]),
+    body: JSON.stringify(texts),
     responseType: "json",
     timeout: getRequestTimeoutMs(), errorDelayMax: 0,
-  });
+  }, control);
   if (xhr?.status !== 200) throw translationHTTPError(xhr) || new Error("Bing 翻译请求失败。");
-  return parseBingTranslation(xhr.response);
+  return xhr.response;
 }
 
 /** Requires no API key, but does require network access. */
 export async function translateWithBuiltIn(
   text: string,
   engine: BuiltInTranslationEngine,
+  control?: TranslationRequestControl,
 ): Promise<string> {
   if (!text.trim()) throw new Error("翻译文本为空。");
-  if (engine === "bing") return translateWithBing(text);
-  return translateWithGoogle(text, engine);
+  if (engine === "bing") return translateWithBing(text, control);
+  return translateWithGoogle(text, engine, control);
 }

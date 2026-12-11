@@ -24,6 +24,7 @@ declare namespace _ZoteroTypes {
       "translateAllPages": boolean;
       "cacheMaxEntries": number;
       "checkpoint.enabled": boolean;
+      "translationAppearance": string;
     };
   }
 }
