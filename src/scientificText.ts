@@ -5,6 +5,10 @@ const NUMBER = "[+−-]?(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?(?:[eE][+−-]?
 const UNIT = "(?:%|‰|°C|°F|mmHg|mg/dL|g/dL|mmol/L|μmol/L|µmol/L|ng/mL|pg/mL|mg/kg|mL/min|kg/m²|kg/m2|mg|μg|µg|ng|pg|kg|mL|μL|µL|mm|cm|μm|µm|nm|km|ms|Hz|kDa|bp|kb|Mb|mM|μM|µM|nM|pM|s|m|h|L|g)";
 const EDGE_LEFT = "(?<![A-Za-z0-9_])";
 const EDGE_RIGHT = "(?![A-Za-z0-9_])";
+// PDF extraction can join a percentage to the following word. Keep the
+// punctuation unit in the token without relaxing boundaries for units like m.
+const UNIT_END = "(?:\\s?" + UNIT + ")?(?:" + EDGE_RIGHT + "|(?<=[%‰])(?=[A-Za-z]))";
+const VALUE_OR_RANGE = "(?:" + NUMBER + ")(?:\\s*[-–−]\\s*(?:" + NUMBER + "))?";
 // PDF extractors can flatten superscript citations into a preceding word.
 const ATTACHED_REFERENCE_RANGE = /(?<=[a-z]{2})[1-9]\d{0,2}\s*[-–−]\s*[1-9]\d{0,2}(?=$|[\s.,;:!?)}\]])/gu;
 const BRACKETED_REFERENCE_RANGE = /^(?:\[([1-9]\d{0,2}-[1-9]\d{0,2})\]|［([1-9]\d{0,2}-[1-9]\d{0,2})］)$/u;
@@ -32,13 +36,15 @@ const PATTERNS = [
   /(?<![A-Za-z0-9_])(?:[cgnmpr]\.\d+(?:[+−-]\d+)?[ACGT]>[ACGT]|p\.[A-Z][a-z]{2}\d+[A-Z][a-z]{2}|rs\d+|HLA-[A-Z]+\*\d+(?::\d+)+)(?![A-Za-z0-9_])/gu,
   new RegExp(EDGE_LEFT + "(?:(?:[PpNn]|HR|aHR|OR|RR|[rR]²|[rR]2|[rR]|[α-ωΑ-Ω])\\s*(?:<=|>=|[=<>≤≥≈])\\s*(?:" + NUMBER + "))" + EDGE_RIGHT, "gu"),
   // Comparators before bare numbers; preserve the direction of clinical thresholds.
-  new RegExp("(?:<=|>=|[<>≤≥＝＜＞])\\s*(?:" + NUMBER + ")(?:\\s?" + UNIT + ")?" + EDGE_RIGHT, "gu"),
+  new RegExp("(?:<=|>=|[<>≤≥＝＜＞])\\s*(?:" + NUMBER + ")" + UNIT_END, "gu"),
   new RegExp(EDGE_LEFT + "(?:" + TERMS + ")" + EDGE_RIGHT, "gu"),
   // Keep supplementary figure labels such as S3–12 as a single reference.
   /(?<![A-Za-z0-9_])S\d+[A-Z]?(?:\s*[-–−]\s*S?\d+[A-Z]?)?(?![A-Za-z0-9_])/gu,
   /(?<![A-Za-z0-9_])[A-Z][A-Z0-9-]{1,11}\d[A-Z0-9-]*(?![A-Za-z0-9_])/gu,
   ATTACHED_REFERENCE_RANGE,
-  new RegExp(EDGE_LEFT + "(?:" + NUMBER + ")(?:\\s*[-–−]\\s*(?:" + NUMBER + "))?(?:\\s?" + UNIT + ")?(?![A-Za-z0-9_]|\\.\\d)", "gu"),
+  // A missing leading space in e.g. "of15–30%and" would lose the first endpoint.
+  new RegExp("(?<=[a-z]{2})" + VALUE_OR_RANGE + "\\s?[%‰](?![0-9_])", "gu"),
+  new RegExp(EDGE_LEFT + VALUE_OR_RANGE + UNIT_END + "(?!\\.\\d)", "gu"),
   /[α-ωΑ-Ω]+(?:[-–][A-Za-z0-9]+)?/gu,
 ];
 function tidySpan(value: string): string { return value.replace(/[.,;:!?。；，]+$/u, ""); }

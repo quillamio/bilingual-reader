@@ -141,3 +141,30 @@ test("a DeepL version prompt cannot be accepted or restored from the translation
   assert.equal(translationQuality("The report discusses older versions of DeepL.",
     "这份报告讨论了 DeepL 的旧版本。"), "valid");
 });
+
+test("PDF percentages touching prose keep their units during validation and recovery", () => {
+  const source = "The model reached 10%accuracy.";
+  assert.deepEqual(scientificSpans(source).map(span => span.text), ["10%"]);
+  assert.equal(translationQuality(source, "模型的准确率为 10%。"), "valid");
+  for (const bad of ["模型的准确率为 10。", "模型的准确率为 11%。", "模型的准确率为 10‰。"]) {
+    assert.equal(translationQuality(source, bad), "missing-scientific-token");
+  }
+  const masked = protectScientificText(source);
+  assert.equal(masked.text, "The model reached [[BRSCI_0000]]accuracy.");
+  assert.equal(masked.restore("准确率为 [[BRSCI_0000]]。"), "准确率为 10%。");
+});
+
+test("attached rates preserve both endpoints, comparison direction and per mille signs", () => {
+  const source = "Rates of15–30%and <=2.5‰were reported.";
+  assert.deepEqual(scientificSpans(source).map(span => span.text), ["15–30%", "<=2.5‰"]);
+  const target = "报告的比例为 15-30% 和 ≤2.5‰。";
+  assert.equal(translationQuality(source, target), "valid");
+  for (const bad of [target.replace("15-", ""), target.replace("30", "31"), target.replace("≤", "≥")]) {
+    assert.equal(translationQuality(source, bad), "missing-scientific-token");
+  }
+});
+
+test("percent handling leaves URLs, identifiers and alphabetic unit boundaries intact", () => {
+  const source = "See https://example.org/10%abc and ID10%foo with 4 more samples.";
+  assert.deepEqual(scientificSpans(source).map(span => span.text), ["https://example.org/10%abc", "ID10", "4"]);
+});
