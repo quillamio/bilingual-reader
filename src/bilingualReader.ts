@@ -1,3 +1,5 @@
+import { peekTranslation } from "./translationCache";
+import { indexed } from "./pdfDOM.ts";
 import {
   DEFAULT_OLLAMA_MODEL,
   DEFAULT_OLLAMA_URL,
@@ -626,10 +628,11 @@ function getPageIndexForRef(structure: any, refPath: string): number | undefined
 }
 
 function collectParagraphs(
-  doc: Document,
+  doc: Document | HTMLElement,
   itemKey: string,
   structure: any,
   checkpoint: ZoteroCheckpoint,
+  snapshot = false,
 ): { paragraphs: ReaderParagraph[]; excluded: boolean } {
   const selector = [
     "#sdt-content p[data-ref-path]",
@@ -647,7 +650,7 @@ function collectParagraphs(
   const totalPages = Array.isArray(structure?.catalog?.pages) ? structure.catalog.pages.length : 0;
   const cutoff = getTranslationPageCount(totalPages);
   const translateAllPages = getTranslateAllPages();
-  const elements = Array.from(doc.querySelectorAll(selector)) as HTMLElement[];
+  const elements = indexed(doc.querySelectorAll(selector)) as HTMLElement[];
   const paragraphs: ReaderParagraph[] = [];
   let excluded = false;
 
@@ -665,6 +668,17 @@ function collectParagraphs(
       continue;
     }
 
+    const next = element.nextElementSibling as HTMLElement | null;
+    const existing = next?.classList.contains(TRANSLATION_CLASS) && next.dataset.state === "done" &&
+      next.dataset.sourceRefPath === refPath && next.textContent?.trim();
+    if (snapshot || existing) {
+      const valid = (text:string) => validScientificTranslation(sourceText,text);
+      const entry = existing ? undefined : checkpoint.get(sourceText, valid);
+      const translation = existing || (entry?.state === "done" && entry.text) ||
+        peekTranslation(itemKey,sourceText,getRoutedCacheTags(getEngine()),valid) || "";
+      paragraphs.push({refPath,sourceText,sourceElement:element,pageIndex,translation});
+      continue;
+    }
     const checkpointEntry = checkpoint.get(sourceText, value => validScientificTranslation(sourceText, value));
     const cached = checkpointEntry?.state === "done" ? undefined : loadRoutedCachedResponse(itemKey, sourceText, getEngine(), value => !validScientificTranslation(sourceText, value));
     if (cached) checkpoint.record(sourceText, { text: cached.text, tag: cached.engineTag });
@@ -689,7 +703,7 @@ function renderTranslationBlock(doc: Document, paragraph: ReaderParagraph): void
   let source = paragraph.sourceElement;
   if (!source.closest("#sdt-content")?.isConnected) {
     const ref = Zotero.getMainWindow().CSS.escape(paragraph.refPath);
-    const candidates = Array.from(doc.querySelectorAll(`#sdt-content [data-ref-path="${ref}"]`)) as HTMLElement[];
+    const candidates = indexed(doc.querySelectorAll(`#sdt-content [data-ref-path="${ref}"]`)) as HTMLElement[];
     const replacement = candidates.find(element => element.tagName === source.tagName && readingSourceText(element) === paragraph.sourceText);
     if (!replacement) return;
     source = paragraph.sourceElement = replacement;
@@ -724,7 +738,7 @@ function renderTranslationBlock(doc: Document, paragraph: ReaderParagraph): void
 }
 
 function clearTranslations(doc: Document): void {
-  const nodes = Array.from(doc.querySelectorAll(`.${TRANSLATION_CLASS}`)) as HTMLElement[];
+  const nodes = indexed(doc.querySelectorAll(`.${TRANSLATION_CLASS}`)) as HTMLElement[];
   for (const node of nodes) {
     try {
       node.remove();
@@ -1226,4 +1240,33 @@ export function cleanupBilingualReader(reader: any): void {
   for (const button of buttons) {
     button.remove();
   }
+}
+
+// Only called on an export clone. No SDT.ensure, request queue or live DOM writes.
+export function fillExportSnapshot(reader:any, clone:HTMLElement) {
+  const id = Number(reader.itemID);
+  const key = String(Zotero.Items.get(id)?.key || reader.itemKey || id);
+  const checkpoint = openTranslationCheckpoint(id,key,getEngine(),true);
+  const {paragraphs} = collectParagraphs(clone,key,getSDTStructure(reader),checkpoint,true);
+  let hits = 0;
+  for (const paragraph of paragraphs) {
+    if (!paragraph.translation) continue;
+    const source = paragraph.sourceElement;
+    let block = source.nextElementSibling as HTMLElement | null;
+    if (!block?.classList.contains(TRANSLATION_CLASS)) {
+      block = clone.ownerDocument!.createElement("div");
+      block.className = TRANSLATION_CLASS;
+      block.dataset.sourceRefPath = paragraph.refPath;
+      source.after(block);
+    }
+    if (block.dataset.state === "done" && block.textContent?.trim()) continue;
+    block.dataset.state = "done";
+    block.textContent = paragraph.translation;
+    hits++;
+  }
+  return {hits,total:paragraphs.length};
+}
+
+export function resumeMissingTranslations(reader:any) {
+  return prepareAndRun(reader,false);
 }

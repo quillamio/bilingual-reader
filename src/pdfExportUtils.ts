@@ -1,3 +1,4 @@
+import { indexed } from "./pdfDOM.ts";
 import type { PDFExportTask } from "./pdfExportTask.ts";
 import { PDFExportCancelledError } from "./pdfExportTask.ts";
 
@@ -56,7 +57,7 @@ export function normalizeExportContent(root: HTMLElement): void {
   const blocks: HTMLElement[] = [root];
   // Zotero's specialized DOM declarations can infer querySelectorAll elements
   // as unknown. This mirrors the cast used in the reader's existing code.
-  const descendants = Array.from(root.querySelectorAll(blockSelector)) as HTMLElement[];
+  const descendants = indexed(root.querySelectorAll(blockSelector)) as HTMLElement[];
   for (const node of descendants) {
     if (node.namespaceURI === "http://www.w3.org/1999/xhtml") blocks.push(node);
   }

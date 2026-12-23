@@ -21,6 +21,8 @@ export async function withPDFOperationDeadline<T>(
 ): Promise<T> {
   task?.throwIfCancelled();
   let unsubscribe: (() => void) | undefined;
+  const started = Date.now();
+  const end = task?.trace?.start(stage);
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -39,7 +41,15 @@ export async function withPDFOperationDeadline<T>(
       return run();
     })]);
     task?.throwIfCancelled();
+    if (Date.now() - started > timeoutMs) {
+      onTimeout?.();
+      throw new PDFOperationTimeoutError(stage,timeoutMs);
+    }
+    end?.();
     return result;
+  } catch (error) {
+    end?.(error);
+    throw error;
   } finally {
     unsubscribe?.();
     if (timer !== undefined) clearTimeout(timer);

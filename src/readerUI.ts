@@ -1,7 +1,9 @@
+import { PDFTrace } from "./pdfDiagnostics";
+import { indexed } from "./pdfDOM.ts";
 import { recordDiagnostic } from "./taskDiagnostics";
 import { PDFExportQueue } from "./pdfExportQueue";
 import { configureBilingualPDFPrintSettings, hasCompletePDFMarkers, normalizeExportContent, sanitizeExportFileBaseName, withPDFPrintDeadline } from "./pdfExportUtils";
-import { freezePDFExportImages, preparePDFExportFigures } from "./pdfExportAssets";
+import { freezePDFExportImages, preparePDFExportFigures, supplementCaptions } from "./pdfExportAssets";
 import { PDF_DEADLINES, PDFOperationTimeoutError, withPDFOperationDeadline, writeTemporaryWithDeadline, waitForPDFExport } from "./pdfOperationDeadline";
 import { PDFExportTask, PDFExportCancelledError } from "./pdfExportTask";
 
@@ -102,16 +104,20 @@ function escapeHTML(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function getTranslationStats(doc: Document): { done: number; unfinished: number } {
-  const blocks = Array.from(doc.querySelectorAll(`.${TRANSLATION_CLASS}`)) as HTMLElement[];
-  let done = 0;
-  let unfinished = 0;
-  for (const block of blocks) {
-    if (block.dataset.state === "done" && (block.textContent || "").trim()) done += 1;
-    else unfinished += 1;
-  }
-  const total = Number((doc.documentElement as HTMLElement)?.dataset.bilingualReaderTranslationTotal) || 0;
-  return { done, unfinished: Math.max(unfinished, total - done) };
+function translationStats(root:HTMLElement, total:number) {
+  const blocks = indexed(root.querySelectorAll("."+TRANSLATION_CLASS)) as HTMLElement[];
+  const done = blocks.filter(b=>b.dataset.state==="done" && b.textContent?.trim()).length;
+  const pending = blocks.filter(b=>["pending","loading","queued"].includes(b.dataset.state || "")).length;
+  return {done, unfinished:Math.max(total,blocks.length)-done, pending};
+}
+
+function removeTemporary(file:any, kind:"html"|"pdf", task?:PDFExportTask) {
+  const log = task?.trace?.files[kind];
+  try {
+    if (!file.exists()) { log?.push("absent"); return; }
+    file.remove(false);
+    log?.push("deleted");
+  } catch (error) { log?.push("delete failed"); task?.trace?.start(kind+" cleanup")(error); }
 }
 
 export function buildExportHTML(
@@ -124,18 +130,18 @@ export function buildExportHTML(
   // Reflow only the export clone. The live SDT reader maintains its original
   // viewport-relative geometry so highlights/annotations keep working.
   normalizeExportContent(root);
-  const unfinishedBlocks = Array.from(
+  const unfinishedBlocks = indexed(
     root.querySelectorAll(`.${TRANSLATION_CLASS}:not([data-state="done"])`),
   ) as HTMLElement[];
   for (const block of unfinishedBlocks) block.remove();
 
-  const removable = Array.from(
+  const removable = indexed(
     root.querySelectorAll("script, style, link, iframe, object, embed, button, input, textarea, select"),
   ) as HTMLElement[];
   for (const element of removable) element.remove();
 
-  for (const node of [root, ...Array.from(root.querySelectorAll("*"))] as Element[]) {
-    for (const attr of Array.from(node.attributes) as Attr[]) {
+  for (const node of [root, ...indexed(root.querySelectorAll("*"))] as Element[]) {
+    for (const attr of indexed(node.attributes) as Attr[]) {
       if (/^on/i.test(attr.name)) node.removeAttribute(attr.name);
     }
   }
@@ -241,7 +247,7 @@ export function buildExportHTML(
     break-inside: auto !important;
     page-break-inside: auto !important;
   }
-  figure[data-bilingual-graphical-abstract="true"] {
+  .br-source-page, figure[data-bilingual-graphical-abstract="true"] {
     break-inside: avoid-page !important;
     page-break-inside: avoid !important;
   }
@@ -254,7 +260,7 @@ export function buildExportHTML(
   }
   figure { margin: 8pt 0; max-width: 100%; overflow: visible; }
   figure img, figure svg, figure canvas { max-height: 225mm !important; }
-  .sdt-source-crop-page { max-width: 100%; aspect-ratio: auto !important; }
+  .sdt-source-crop-page { break-inside: avoid-page !important; page-break-inside: avoid !important; max-width: 100%; aspect-ratio: auto !important; }
   .sdt-source-crop-page img { display: block; }
   table {
     width: 100%;
@@ -402,27 +408,34 @@ export async function printHTMLToPDF(
 
   if (/\p{Script=Han}/u.test(html)) {
     const { addPrintCJKFont } = await import("./pdfDirectExport");
-    html = await addPrintCJKFont(html, task);
+    html = await withPDFOperationDeadline("准备中文字体",60000,()=>addPrintCJKFont(html,task),undefined,task);
   }
   const HiddenBrowser = getHiddenBrowserConstructor();
-  const browser = new HiddenBrowser({ useHiddenFrame: false });
+  const stage = <T>(name:string, run:()=>Promise<T>) => {
+    task?.reportProgress(name);
+    return task?.trace ? task.trace.run(name,run) : run();
+  };
+  let browser:any;
   const htmlFile = Zotero.getTempDirectory();
   htmlFile.append("br-print-" + Date.now() + "-" + Math.random().toString(36).slice(2) + ".html");
 
   try {
     // A local temporary file avoids huge encoded data URLs and logging PDF
     // contents in the browser's load diagnostic.
-    await writeTemporaryWithDeadline("打印 HTML 临时文件写入", PDF_DEADLINES.fileWrite,
+    task?.trace?.files.html.push("allocated");
+    await stage("正在写入临时文档",()=>writeTemporaryWithDeadline("打印 HTML 临时文件写入", PDF_DEADLINES.fileWrite,
       () => (Zotero.File as any).putContentsAsync(htmlFile.path, html),
-      () => { if (htmlFile.exists()) htmlFile.remove(false); }, task);
-    const loaded = await withPDFOperationDeadline("隐藏浏览器加载", PDF_DEADLINES.browserLoad,
-      () => browser.load(htmlFile.path), undefined, task);
+      () => removeTemporary(htmlFile,"html",task), task));
+    task?.trace?.files.html.push("written");
+    browser = new HiddenBrowser({ useHiddenFrame:false });
+    const loaded = await stage("正在加载 HiddenBrowser",()=>withPDFOperationDeadline("隐藏浏览器加载", PDF_DEADLINES.browserLoad,
+      () => browser.load(htmlFile.path), undefined, task));
     if (!loaded) throw new Error("用于导出的中英对照页面加载失败。");
 
     // 'interactive' is too early: lazy images may still be loading.
     // Never silently print if the ready-state actor failed.
-    await withPDFOperationDeadline("打印页面资源加载", PDF_DEADLINES.browserReady,
-      () => browser.waitForDocument({ allowInteractiveAfter: false }), undefined, task);
+    await stage("正在等待打印资源",()=>withPDFOperationDeadline("打印页面资源加载", PDF_DEADLINES.browserReady,
+      () => browser.waitForDocument({ allowInteractiveAfter: false }), undefined, task));
 
     const browsingContext = browser.browsingContext;
     if (!browsingContext?.print) {
@@ -452,16 +465,15 @@ export async function printHTMLToPDF(
 
     // A hung Gecko print must reach finally so the hidden browser is destroyed.
     // Allow longer for a whole-document reflow than for a positioned page.
-    await withPDFPrintDeadline(() => browsingContext.print(settings), size ? 120000 : 300000, task,
-      () => { if (tempFile.exists()) tempFile.remove(false); });
-    await waitForGeneratedFile(tempFile, task);
+    await stage("正在生成 PDF",()=>withPDFPrintDeadline(() => browsingContext.print(settings), size ? 120000 : 300000, task,
+      () => removeTemporary(tempFile,"pdf",task)));
+    await stage("正在检查 PDF 完整性",()=>waitForGeneratedFile(tempFile,task));
+    task?.trace?.files.pdf.push("written and verified");
   } finally {
     try {
-      browser.destroy();
-    } catch (_) {
-      // Best-effort cleanup only.
-    }
-    try { if (htmlFile.exists()) htmlFile.remove(false); } catch (_) { /* Temp only */ }
+      browser?.destroy();
+    } catch (error) { task?.trace?.start("HiddenBrowser cleanup")(error); }
+    removeTemporary(htmlFile,"html",task);
   }
 }
 
@@ -518,58 +530,91 @@ export async function exportBilingualPDF(
     return;
   }
 
-  const doc = getSDTDocument(reader);
-  if (!doc?.querySelector("#sdt-content")) {
-    showMessage(reader, "请先在 Zotero 阅读模式中开启中英对照，再导出 PDF。");
-    return;
-  }
-
-  const { done, unfinished } = getTranslationStats(doc);
-  if (!done) {
-    showMessage(reader, "当前没有已成功完成的译文，暂时无法导出中英对照 PDF。");
-    return;
-  }
-  const parentTitle = String(parentItem.getField("title") || sourceAttachment?.getField("title") || "文献");
-  const tempFile = Zotero.getTempDirectory();
-  // A stable .pdf suffix must not depend on the length of the article title.
-  tempFile.append(`bilingual-reader-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.pdf`);
-
+  task ??= new PDFExportTask();
+  const trace = task.trace = new PDFTrace();
+  let tempFile:any;
+  const stage = <T>(name:string, operation:()=>Promise<T>) => {
+    task!.throwIfCancelled();
+    task!.reportProgress(name);
+    return trace.run(name,operation);
+  };
   try {
-    if (tempFile.exists()) tempFile.remove(false);
-  } catch (_) {
-    // A timestamped file should normally not exist.
-  }
-
-  try {
-    const liveRoot = doc.querySelector("#sdt-content") as HTMLElement;
-    task?.reportProgress("正在准备阅读模式图像…");
-    await preparePDFExportFigures(getActiveSDTView(reader), liveRoot, reader, task);
-    const exportClone = liveRoot.cloneNode(true) as HTMLElement;
-    for (const fragment of exportClone.querySelectorAll("[data-bilingual-graphic-fragment][hidden]")) fragment.remove();
-    const assets = await freezePDFExportImages(liveRoot, exportClone, task);
-    task?.throwIfCancelled();
-    const missingImages = assets.failed + assets.absentFigureCaptions;
-    const suffix = unfinished > 0 || missingImages ? "中英对照翻译（部分内容）" : undefined;
-    const html = buildExportHTML(doc, `${parentTitle} - 中英对照翻译`, exportClone);
-    task?.reportProgress("正在打印上下对照 PDF…");
-    await printHTMLToPDF(html, tempFile, undefined, task);
-    await importExportedPDF(tempFile, sourceAttachment, suffix, task);
-    const notes = [];
-    if (unfinished) notes.push(`${unfinished} 段尚未完成，可点击 🔄 补译后重新导出。`);
-    if (missingImages) notes.push(`${missingImages} 个图像或图注缺少资源。`);
-    showPDFExportComplete("已添加到文献主条目。", ...notes);
-    recordDiagnostic("local", "export", "success");
-  } catch (error: any) {
-    if (error instanceof PDFExportCancelledError || task?.cancelled) return;
-    Zotero.logError(error as Error);
-    showMessage(reader, `导出中英对照 PDF 失败：${error?.message || String(error)}`);
-    return;
+    const {doc,liveRoot,view,total} = await stage("正在读取已有译文",()=>withPDFOperationDeadline("读取阅读器",15000,()=>{
+      const doc = getSDTDocument(reader);
+      const liveRoot = doc?.querySelector<HTMLElement>("#sdt-content");
+      if (!doc || !liveRoot) throw new Error("请先在 Zotero 阅读模式中开启中英对照，再导出 PDF。");
+      const view = getActiveSDTView(reader);
+      try {
+        const internal = getInternalReader(reader);
+        const active = internal._lastViewPrimary === false && internal._secondaryView || internal._primaryView;
+        const win = active?._iframeWindow;
+        trace.pages = view?.getData?.()?.structure?.catalog?.pages?.length || win?.PDFViewerApplication?.pdfDocument?.numPages;
+        const version = win?.pdfjsLib?.version || win?.PDFViewerApplication?.pdfjsVersion;
+        if (/^\d+\.\d+\.\d+$/.test(version)) trace.pdfjs=version;
+      } catch (_) { /* Metadata is optional. */ }
+      const total = Number((doc.documentElement as HTMLElement)?.dataset.bilingualReaderTranslationTotal)||0;
+      return {doc,liveRoot,view,total};
+    },undefined,task));
+    const {fillExportSnapshot,resumeMissingTranslations} = await import("./bilingualReader");
+    task.throwIfCancelled();
+    const snapshot = (root:HTMLElement) => {
+      const initial = translationStats(root,total);
+      const {hits,total:expected} = initial.unfinished || !initial.done ? fillExportSnapshot(reader,root) : {hits:0,total};
+      return trace.coverage = {...translationStats(root,Math.max(total,expected)),pending:initial.pending,hits};
+    };
+    const initial = await stage("正在核对翻译缓存",()=>withPDFOperationDeadline("缓存快照",30000,()=>
+      snapshot(liveRoot.cloneNode(true) as HTMLElement),undefined,task));
+    if (initial.unfinished) {
+      task.reportProgress("等待确认缺失译文 "+initial.unfinished+" 段");
+      const selection:{value?:number}={};
+      const options = initial.done ? ["保留原文继续导出","仅补译缺失段落，完成后再点导出"] : ["补译后再点导出"];
+      if (!Services.prompt.select(Zotero.getMainWindow() as any,"译文尚未完成",
+        "缺少 "+initial.unfinished+" 段译文。补译将使用当前翻译配置。",options,selection)) throw new PDFExportCancelledError();
+      if (!initial.done || selection.value===1) {
+        trace.result="translation requested";
+        void resumeMissingTranslations(reader).catch(error=>Zotero.logError(error));
+        return;
+      }
+    } else if (!initial.done) throw new Error("没有可导出的译文，请先开启中英对照。");
+    const title = String(parentItem.getField("title") || sourceAttachment?.getField("title") || "文献");
+    tempFile = Zotero.getTempDirectory();
+    tempFile.append("bilingual-reader-"+Date.now()+"-"+Math.random().toString(36).slice(2)+".pdf");
+    trace.files.pdf.push("allocated");
+    await stage("正在准备图表",()=>preparePDFExportFigures(view,liveRoot,reader,task));
+    task.throwIfCancelled();
+    if (doc!==getSDTDocument(reader) || !liveRoot.isConnected) throw new Error("阅读器已切换，请重新导出。");
+    const {clone,done,unfinished} = await stage("正在保存阅读器快照",()=>withPDFOperationDeadline("阅读器快照",30000,()=>{
+      const clone = liveRoot.cloneNode(true) as HTMLElement;
+      return {clone,...snapshot(clone)};
+    },undefined,task));
+    if (done<initial.done || unfinished>initial.unfinished) throw new Error("导出期间译文发生变化，请重新导出。");
+    const assets = await stage("正在嵌入图表",()=>freezePDFExportImages(liveRoot,clone,task));
+    for (const fragment of indexed(clone.querySelectorAll("[data-bilingual-graphic-fragment][hidden]")) as Element[]) fragment.remove();
+    const unresolved = assets.absentFigureCaptions ?
+      await stage("正在核对缺图图注",()=>supplementCaptions(reader,view,clone,task!)) : 0;
+    const missing = assets.failed + unresolved;
+    trace.assets={...assets,unresolved};
+    trace.page=trace.figure=undefined;
+    if (missing) task.reportProgress("等待确认缺失图表");
+    task.throwIfCancelled();
+    if (missing && !Zotero.getMainWindow().confirm(missing+" 处图表资源缺失。保留位置并标注后继续导出？")) throw new PDFExportCancelledError();
+    const html = await stage("正在构建双语文档",()=>withPDFOperationDeadline("构建双语文档",60000,async()=>{
+      await waitForPDFExport(0,task);
+      return buildExportHTML(doc,title+" - 中英对照翻译",clone);
+    },undefined,task));
+    await stage("正在准备 PDF 打印",()=>printHTMLToPDF(html,tempFile,undefined,task));
+    const suffix = unfinished || missing ? "中英对照翻译（部分内容）" : undefined;
+    await stage("正在保存至 Zotero",()=>importExportedPDF(tempFile,sourceAttachment,suffix,task));
+    trace.result = suffix ? "partial" : "success";
+    showPDFExportComplete("已添加到文献主条目。", ...(suffix ? ["缺少译文 "+unfinished+" 段，图表资源 "+missing+" 处。"] : []));
+    recordDiagnostic("local","export",suffix?"partial":"success");
+  } catch(error) {
+    trace.result = error instanceof PDFExportCancelledError || task.cancelled ? "cancelled" : "failed";
+    if (trace.result==="cancelled") trace.reason ??= task.cancelled ? "task cancelled" : "dialog declined";
+    trace.start(trace.result)(error);
+    throw error;
   } finally {
-    try {
-      if (tempFile.exists()) tempFile.remove(false);
-    } catch (_) {
-      // The imported Zotero attachment has already copied the file.
-    }
+    if (tempFile) removeTemporary(tempFile,"pdf",task);
   }
 }
 
@@ -585,35 +630,26 @@ function createPDFExportProgress(doc: Document, button: HTMLButtonElement) {
   stop.style.cssText = "grid-area:1/1; width:7px; height:7px; border-radius:1.5px; background:currentColor;";
   icon.append(ring, stop);
   button.replaceChildren(icon);
-
-  let spinner: Animation | undefined;
-  const view = doc.defaultView;
-  const shouldSpin = view && !view.matchMedia("(prefers-reduced-motion: reduce)")?.matches;
+  const status = doc.createElement("span");
+  status.setAttribute("role","status");
+  status.style.cssText = "position:fixed;bottom:18px;right:22px;z-index:2147483646;background:#24272c;color:white;font:13px/1.5 system-ui;padding:6px 12px;border-radius:6px;pointer-events:none;";
+  if (doc.defaultView && doc.body !== button.parentElement) doc.body?.append(status);
   return {
+    clear() { status.remove(); },
     update(stage: string, done?: number, total?: number) {
       const known = done !== undefined && total !== undefined && Number.isFinite(done) && Number.isFinite(total) && total > 0;
       const percent = known ? Math.min(100, Math.max(0, done / total * 100)) : undefined;
-      const fill = percent ?? 28;
+      const fill = percent ?? 100;
       ring.style.background = `conic-gradient(currentColor ${fill}%, color-mix(in srgb, currentColor 20%, transparent) ${fill}%)`;
-      if (percent === undefined) {
-        if (shouldSpin && ring.isConnected && !spinner && typeof ring.animate === "function") {
-          spinner = ring.animate([{ transform: "rotate(0turn)" }, { transform: "rotate(1turn)" }],
-            { duration: 950, iterations: Infinity });
-        }
-      } else {
-        spinner?.cancel();
-        spinner = undefined;
-      }
-
       stop.hidden = button.disabled;
       const description = known ? `${stage} · ${done}/${total}` : stage;
+      status.textContent = description;
       const title = button.disabled ? description : `${description} · 点击停止`;
       if (button.title !== title) {
         button.title = title;
         button.setAttribute("aria-label", title);
       }
     },
-    clear() { spinner?.cancel(); },
   };
 }
 
@@ -632,8 +668,9 @@ export function renderReaderExportButton(event: any, selectExport = choosePDFExp
           const existing = exportTasks.get(reader);
           if (existing) {
             if (existing.canCancel) {
-              button.disabled = true;
+              try { button.disabled = true; } catch (_) { /* detached */ }
               existing.reportProgress("正在停止导出…");
+              if (existing.trace) existing.trace.reason="stop button";
               existing.cancel();
             }
             return;
@@ -641,31 +678,33 @@ export function renderReaderExportButton(event: any, selectExport = choosePDFExp
           const choice = selectExport(reader);
           if (!choice) return;
           const oldTitle = button.title;
-          const progress = createPDFExportProgress(doc, button);
+          let progress: ReturnType<typeof createPDFExportProgress> | undefined;
+          try { progress = createPDFExportProgress(doc, button); } catch (_) { /* optional UI */ }
           const task = new PDFExportTask(() => {
             button.disabled = true;
-            progress.update("正在保存 Zotero 附件…");
-          }, progress.update);
+            progress?.update("正在保存至 Zotero…");
+          }, progress?.update);
           exportTasks.set(reader, task);
-          button.setAttribute("aria-busy", "true");
-          progress.update("正在准备导出…");
+          try { button.setAttribute("aria-busy", "true"); } catch (_) { /* detached */ }
+          task.reportProgress("正在准备导出…");
           const provider = choice === "stacked" ? "local" : choice;
           recordDiagnostic(provider,"export","start");
           void exportBilingualPDF(reader, choice, null, task).catch(error => {
-            recordDiagnostic(provider,"export",task.cancelled?"cancelled":"failure");
+            recordDiagnostic(provider,"export",task.cancelled || error instanceof PDFExportCancelledError?"cancelled":"failure");
             if (!task.cancelled && !(error instanceof PDFExportCancelledError)) {
               Zotero.logError(error as Error);
               showMessage(reader, String((error as Error).message || error));
             }
           }).finally(() => {
             exportTasks.delete(reader);
-            progress.clear();
+            try { progress?.clear(); } catch (_) { /* detached */ }
+
             try {
+              button.disabled = false;
               button.textContent = PRINTER_EMOJI;
               button.title = oldTitle;
               button.setAttribute("aria-label", oldTitle);
               button.setAttribute("aria-busy", "false");
-              button.disabled = false;
             } catch (_) { /* Reader may have closed during export. */ }
           });
         },
@@ -675,7 +714,11 @@ export function renderReaderExportButton(event: any, selectExport = choosePDFExp
 }
 
 export function cleanupReaderUI(reader: any): void {
-  if (reader && typeof reader === "object") exportTasks.get(reader)?.cancel();
+  if (reader && typeof reader === "object") {
+    const task = exportTasks.get(reader);
+    if (task?.trace && task.canCancel) task.trace.reason="reader closed";
+    task?.cancel();
+  }
   let doc: Document | null = null;
   try {
     doc = reader?._iframeWindow?.document || null;

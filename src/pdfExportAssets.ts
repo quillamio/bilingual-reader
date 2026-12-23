@@ -1,5 +1,7 @@
-import { PDF_DEADLINES, withPDFOperationDeadline } from "./pdfOperationDeadline";
-import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
+import { renderPDFRegion, snapshotPDFPage } from "./pdfNativeRuntime";
+import { indexed } from "./pdfDOM.ts";
+import { PDF_DEADLINES, waitForPDFExport, withPDFOperationDeadline } from "./pdfOperationDeadline";
+import { PDFExportCancelledError, PDFExportTask } from "./pdfExportTask";
 /**
  * Freeze images in the current SDT reader before printing its cloned HTML.
  *
@@ -11,7 +13,7 @@ import { PDFExportCancelledError, type PDFExportTask } from "./pdfExportTask";
  * Zotero renders source-PDF figure crops only as they approach the viewport.
  * Prepare those crops before taking the export snapshot.
  */
-import { recoverReadingFigure, registerGraphicalAbstractCrops } from "./pdfReadingFigures";
+import { recoverReadingFigure, registerGraphicalAbstractCrops, sourceRegions } from "./pdfReadingFigures";
 
 export interface ExportAssetReport {
   imageElements: number;
@@ -26,7 +28,7 @@ const MAX_EMBEDDED_IMAGE_BYTES = 32 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 96 * 1024 * 1024;
 
 function exportElements<T extends Element>(root: HTMLElement, selector: string): T[] {
-  return Array.from(root.querySelectorAll(selector)) as T[];
+  return indexed(root.querySelectorAll(selector)) as T[];
 }
 
 /** Ask the native SDT view to render offscreen source crops before cloning. */
@@ -38,28 +40,64 @@ export async function preparePDFExportFigures(view: any, root: HTMLElement, read
       'figure.sdt-source-crop[data-source-crop-state="unavailable"], ' +
       'figure.sdt-source-crop[data-source-crop-state="loaded"]',
   );
-  for (const figure of pending) {
+  for (const [index,figure] of pending.entries()) {
     if (figure.hidden && figure.dataset.bilingualGraphicFragment === "true") continue;
-    task?.throwIfCancelled();
-    let expired = false;
-    const render = async () => {
-      if (figure.dataset.sourceCropState === "ready") await view?._loadSourceCrop?.(figure);
-      // The reader can start a lazy crop between selection and this call.
-      while (!expired && figure.dataset.sourceCropState === "loading" && figure.isConnected) {
-        await Zotero.Promise.delay(50);
-      }
-      if (!expired) await recoverReadingFigure(reader, view, figure, () => expired);
-    };
-    try {
-      await withPDFOperationDeadline("原始 PDF 图表提取", 20000, render,
-        () => { expired = true; }, task);
-    } catch (error) {
-      if (error instanceof PDFExportCancelledError) throw error;
-      Zotero.logError(error as Error);
-    } finally {
-      expired = true;
+    task?.reportProgress("正在准备图表",index+1,pending.length);
+    if (task?.trace) {
+      task.trace.figure=index+1;
+      const page=sourceRegions(view,figure).keys().next().value;
+      task.trace.page=page===undefined ? undefined : page+1;
+    }
+    for (let attempt=0;attempt<2;attempt++) {
+      task?.throwIfCancelled();
+      const child = new PDFExportTask();
+      child.trace=task?.trace;
+      const unsubscribe = task?.onCancel(()=>child.cancel());
+      let native:any;
+      try {
+        await withPDFOperationDeadline("原始 PDF 图表提取",20000,async()=>{
+          if (figure.dataset.sourceCropState === "ready") {
+            native=view?._loadSourceCrop?.(figure);
+            await (native?.promise || native);
+          }
+          while (figure.dataset.sourceCropState === "loading" && figure.isConnected) {
+            await waitForPDFExport(50,child);
+          }
+          child.throwIfCancelled();
+          await recoverReadingFigure(reader,view,figure,()=>child.cancelled,child);
+          const images=exportElements<HTMLImageElement>(figure,"img");
+          if (!images.length || images.some(img=>!normalizeSrc(img) || (img.complete && !img.naturalWidth))) {
+            throw new Error("图表缺少有效图像");
+          }
+        },()=>{child.cancel();native?.cancel?.();},task);
+        break;
+      } catch (error) {
+        task?.throwIfCancelled();
+        if (attempt) Zotero.logError(error as Error);
+      } finally { unsubscribe?.(); child.cancel(); }
     }
   }
+}
+
+async function retryImage<T>(stage:string, task:PDFExportTask|undefined, run:(abort:(fn:()=>void)=>void)=>Promise<T>|T) {
+  for (let attempt=0;;attempt++) {
+    let abort:(()=>void)|undefined;
+    try {
+      return await withPDFOperationDeadline(stage,PDF_DEADLINES.image,()=>run(fn=>{abort=fn;}),()=>abort?.(),task);
+    } catch(error) {
+      if (attempt || error instanceof PDFExportCancelledError) throw error;
+    }
+  }
+}
+
+function placeholder(target:Element) {
+  const note=target.ownerDocument!.createElement("div");
+  note.className="br-missing-image";
+  note.textContent="【图表未能载入，请对照原始 PDF】";
+  const svg=target.closest("svg");
+  if (svg) svg.after(note);
+  else if (target.matches("figure,figcaption,.sdt-caption")) target.prepend(note);
+  else (target.closest("picture") || target).replaceWith(note);
 }
 
 function normalizeSrc(image: HTMLImageElement): string {
@@ -93,26 +131,32 @@ function bufferToBase64(buffer: ArrayBuffer): string {
   return Zotero.getMainWindow().btoa(output);
 }
 
-async function loadImageBytes(url: string, doc: Document): Promise<{ body: ArrayBuffer; mime: string }> {
+async function loadImageBytes(url: string, doc: Document, abort:(fn:()=>void)=>void): Promise<{ body: ArrayBuffer; mime: string }> {
   // A blob URL often only exists in the document that created it.
-  const win = doc.defaultView as (Window & { fetch?: typeof fetch }) | null;
+  const win = doc.defaultView;
   // Only reader-scoped blob URLs require the originating window. Normal
   // HTTP/resource URLs use Zotero.HTTP with a bounded 15-second timeout;
   // window.fetch() can hang indefinitely during PDF export.
   if (/^blob:/iu.test(url)) {
-    if (!win || typeof win.fetch !== "function") {
+    if (!win) {
       throw new Error("Reader blob URL is not accessible.");
     }
-    return withPDFOperationDeadline("阅读模式图片读取", PDF_DEADLINES.image, async () => {
-      const response = await win.fetch!(url, { credentials: "omit" });
-      if (!response.ok) throw new Error("Cannot load reader blob image.");
-      const blob = await response.blob();
-      return { body: await blob.arrayBuffer(), mime: mimeFor(url, blob.type) };
-    });
+    const xhr = new (win as any).XMLHttpRequest() as XMLHttpRequest;
+    abort(()=>xhr.abort());
+    try {
+      return await new Promise<{body:ArrayBuffer;mime:string}>((resolve,reject)=>{
+        xhr.open("GET",url,true);
+        xhr.responseType="arraybuffer";
+        xhr.onload=()=>resolve({body:xhr.response,mime:mimeFor(url,xhr.getResponseHeader("Content-Type")||"")});
+        xhr.onerror=xhr.onabort=()=>reject(new Error("无法读取阅读器图片"));
+        xhr.send();
+      });
+    } finally { xhr.onload=xhr.onerror=xhr.onabort=null; }
   }
   const xhr = await Zotero.HTTP.request("GET", url, {
     responseType: "arraybuffer",
     timeout: 15000,
+    cancellerReceiver:abort,
   });
   if (xhr?.status !== 200) throw new Error("Cannot retrieve original image bytes.");
   // Firefox may return a cross-compartment ArrayBuffer, which fails
@@ -139,7 +183,7 @@ function setEmbeddedImage(target: HTMLImageElement, url: string): void {
   target.setAttribute("loading", "eager");
   // The source may have been picked via <picture> and override our new src.
   if (target.parentElement?.tagName.toLowerCase() === "picture") {
-    for (const source of Array.from(target.parentElement.querySelectorAll("source")) as Element[]) {
+    for (const source of indexed(target.parentElement.querySelectorAll("source")) as Element[]) {
       source.remove();
     }
   }
@@ -151,9 +195,61 @@ function isCaptionWithoutNearbyImage(caption: Element): boolean {
   }
   const container = caption.closest("figure");
   if (container) return !container.querySelector("img, svg, canvas, picture");
-  const previous = caption.previousElementSibling;
+  let previous = caption.previousElementSibling;
+  if (previous?.matches(".bilingual-reader-translation")) previous=previous.previousElementSibling;
   return !previous?.matches("figure, img, svg, canvas, picture") &&
     !previous?.querySelector("img, svg, canvas, picture");
+}
+
+// A multi-panel graphic may be reduced to text labels by SDT, with no
+// <figure> at all. Use the caption's anchored source page, never guess a crop.
+export async function supplementCaptions(reader:any, view:any, clone:HTMLElement, task:PDFExportTask) {
+  const captions=exportElements<HTMLElement>(clone,"figcaption, .sdt-caption").filter(isCaptionWithoutNearbyImage);
+  const pages=view?.getData?.()?.structure?.catalog?.pages || view?._structure?.catalog?.pages;
+  let missing=0;
+  for (const [i,caption] of captions.entries()) {
+    task.throwIfCancelled();
+    const page=sourceRegions(view,caption).keys().next().value;
+    const box = page===undefined ? undefined : pages?.[page]?.viewRect;
+    if (task.trace) {
+      task.trace.page=page===undefined?undefined:page+1;
+      task.trace.figure=i+1;
+    }
+    task.reportProgress("正在补充图注对应原页",i+1,captions.length);
+    let recovered=false;
+    if (page!==undefined && box?.length===4 && indexed(box).every(Number.isFinite)) {
+      for(let attempt=0;attempt<2;attempt++) {
+        const end=task.trace?.start("图注原页补渲染");
+        const image=clone.ownerDocument!.createElement("img");
+        try {
+          const internal=reader?._internalReader || reader;
+          const active=internal._lastViewPrimary===false && internal._secondaryView || internal._primaryView;
+          const win=active?._iframeWindow;
+          const pdf=win?.PDFViewerApplication?.pdfDocument;
+          // Prefer a private canvas and cancellable RenderTask. Retain the
+          // native renderer as the single fallback for older viewer APIs.
+          const src=!attempt && pdf?.getPage ?
+            await snapshotPDFPage(pdf,page,clone.ownerDocument!,win,2.5,task) :
+            await renderPDFRegion(reader,page,indexed<number>(box),task);
+          if (!src) throw new Error("图注原页不可用");
+          image.src=src;
+          await withPDFOperationDeadline("补图解码",10000,()=>image.decode(),()=>image.removeAttribute("src"),task);
+          const figure=clone.ownerDocument!.createElement("figure");
+          figure.className="br-source-page";
+          figure.append("图表所在原文第 "+(page+1)+" 页（阅读模式未提供独立图像）",image);
+          caption.before(figure);
+          recovered=true;
+          end?.();
+          break;
+        } catch(error) {
+          end?.(error);
+          task.throwIfCancelled();
+        }
+      }
+    }
+    if (!recovered) { missing++; placeholder(caption); }
+  }
+  return missing;
 }
 
 /**
@@ -179,18 +275,41 @@ export async function freezePDFExportImages(
       source, "figcaption, .sdt-caption",
     ).filter(isCaptionWithoutNearbyImage).length,
   };
+
+  for (const figure of exportElements<Element>(clone,"figure.sdt-source-crop")) {
+    if (!figure.querySelector("img,canvas,svg,.br-missing-image") && !figure.matches("[data-bilingual-graphic-fragment][hidden]")) {
+      placeholder(figure);
+      report.failed++;
+    }
+  }
   let totalBytes = 0;
   const count = Math.min(originalImages.length, cloneImages.length);
   for (let i = 0; i < count; i++) {
     task?.throwIfCancelled();
     const original = originalImages[i];
     const target = cloneImages[i];
+    task?.reportProgress("正在嵌入图像",i+1,count);
+    if (task?.trace) { task.trace.figure=i+1; task.trace.page=undefined; }
     const src = normalizeSrc(original);
     if (!src) {
+      placeholder(target);
       report.failed++;
       continue;
     }
     if (src.startsWith("data:")) {
+      if (task && typeof original.decode==="function") {
+        try {
+          await retryImage("验证图像解码",task,abort=>{
+            const image=original.ownerDocument!.createElement("img");
+            abort(()=>image.removeAttribute("src"));
+            image.src=src;
+            return image.decode();
+          });
+        } catch(error) {
+          if (error instanceof PDFExportCancelledError) throw error;
+          placeholder(target); report.failed++; continue;
+        }
+      }
       setEmbeddedImage(target, src);
       report.preserved++;
       continue;
@@ -198,19 +317,18 @@ export async function freezePDFExportImages(
     try {
       const doc = original.ownerDocument;
       if (!doc) throw new Error("Image element has no owner document.");
-      const { body, mime } = await withPDFOperationDeadline("阅读模式图像提取", PDF_DEADLINES.image,
-        () => loadImageBytes(src, doc), undefined, task);
+      const { body, mime } = await retryImage("阅读模式图像提取",task,abort=>loadImageBytes(src,doc,abort));
       if (!body.byteLength || body.byteLength > MAX_EMBEDDED_IMAGE_BYTES ||
         totalBytes + body.byteLength > MAX_TOTAL_IMAGE_BYTES) {
         throw new Error("Image exceeds export size limit.");
       }
       totalBytes += body.byteLength;
-      setEmbeddedImage(target, "data:" + mime + ";base64," + bufferToBase64(body));
+      setEmbeddedImage(target, "data:" + mime + ";base64," + await retryImage("图片编码",task,()=>bufferToBase64(body)));
       report.embedded++;
     } catch (error) {
       if (error instanceof PDFExportCancelledError) throw error;
       // Do not export a dead reader-only blob URL into HiddenBrowser.
-      if (/^blob:/iu.test(src)) target.removeAttribute("src");
+      placeholder(target);
       report.failed++;
     }
   }
@@ -223,7 +341,7 @@ export async function freezePDFExportImages(
     const original = originalCanvases[i];
     const target = cloneCanvases[i];
     try {
-      const dataURI = original.toDataURL("image/png");
+      const dataURI = await retryImage("Canvas 转换",task,()=>original.toDataURL("image/png"));
       if (!/^data:image\/png;base64,/iu.test(dataURI) || dataURI.length < 32) {
         throw new Error("Canvas has no pixel data.");
       }
@@ -237,7 +355,9 @@ export async function freezePDFExportImages(
       replacement.style.cssText = original.style.cssText;
       target.replaceWith(replacement);
       report.embedded++;
-    } catch (_) {
+    } catch (error) {
+      if (error instanceof PDFExportCancelledError) throw error;
+      placeholder(target);
       // A tainted canvas cannot be serialized. Never pretend it was copied.
       report.failed++;
     }
@@ -256,7 +376,7 @@ export async function freezePDFExportImages(
     const target = targetSvgImages[i];
     const raw = original.getAttribute("href") ||
       original.getAttributeNS("http://www.w3.org/1999/xlink", "href") || "";
-    if (!raw) continue;
+    if (!raw) { placeholder(target); report.failed++; continue; }
     if (raw.startsWith("data:")) {
       report.preserved++;
       continue;
@@ -265,19 +385,19 @@ export async function freezePDFExportImages(
       const uri = new URL(raw, original.ownerDocument?.baseURI || "about:blank").href;
       const owner = original.ownerDocument;
       if (!owner) throw new Error("SVG has no document.");
-      const { body, mime } = await withPDFOperationDeadline("SVG 图像提取", PDF_DEADLINES.image,
-        () => loadImageBytes(uri, owner), undefined, task);
+      const { body, mime } = await retryImage("SVG 图像提取",task,abort=>loadImageBytes(uri,owner,abort));
       if (!body.byteLength || body.byteLength > MAX_EMBEDDED_IMAGE_BYTES ||
           totalBytes + body.byteLength > MAX_TOTAL_IMAGE_BYTES) {
         throw new Error("SVG image is too large.");
       }
       totalBytes += body.byteLength;
-      const embedded = "data:" + mime + ";base64," + bufferToBase64(body);
+      const embedded = "data:" + mime + ";base64," + await retryImage("图片编码",task,()=>bufferToBase64(body));
       target.setAttribute("href", embedded);
       target.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", embedded);
       report.embedded++;
     } catch (error) {
       if (error instanceof PDFExportCancelledError) throw error;
+      placeholder(target);
       report.failed++;
     }
   }

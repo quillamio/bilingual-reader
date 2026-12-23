@@ -47,6 +47,7 @@ import { getCloudKey, setCloudKey } from "../pdfCloudParsers";
 import { checkBelinConnection } from "../belinDocClient";
 import { checkPaddleConnection } from "../paddleOCRClient";
 
+import { getPDFDiagnosticReport } from "../pdfDiagnostics";
 import { getDiagnosticReport } from "../taskDiagnostics";
 import {
   DEFAULT_APPEARANCE, getTranslationAppearance, registerAppearanceStyle, setTranslationAppearance,
@@ -440,6 +441,11 @@ export async function registerPrefsScripts(window: Window): Promise<void> {
   root.dataset.initialized = "true";
 
   bindTranslationAppearance(doc);
+  getElement<HTMLButtonElement>(doc, "br-copy-pdf")?.addEventListener("click", () => {
+    Zotero.Utilities.Internal.copyTextToClipboard(getPDFDiagnosticReport());
+    const status = getElement<HTMLElement>(doc, "br-diagnostics-status");
+    if (status) status.textContent = "已复制 PDF 导出诊断";
+  });
   getElement<HTMLButtonElement>(doc, "br-copy-diagnostics")?.addEventListener("click", () => {
     Zotero.Utilities.Internal.copyTextToClipboard(getDiagnosticReport());
     const status = getElement<HTMLElement>(doc, "br-diagnostics-status");

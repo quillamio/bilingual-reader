@@ -94,7 +94,8 @@ function persistCacheIndex(): void {
     clearTimeout(persistTimer);
     persistTimer = undefined;
   }
-  prefSet(CACHE_INDEX_KEY, JSON.stringify(getCacheIndex()));
+  const payload = JSON.stringify(getCacheIndex());
+  if (prefGet(CACHE_INDEX_KEY) !== payload) prefSet(CACHE_INDEX_KEY, payload);
 }
 
 function schedulePersistCacheIndex(): void {
@@ -238,4 +239,15 @@ export function clearTranslationCache(): TranslationCacheStats {
   }
   cacheIndex = [];
   return { entries: removed, chars };
+}
+
+// Export is a read-only snapshot. Never evict, migrate or touch the LRU here.
+export function peekTranslation(itemKey:string, source:string, tags:string[], valid:(text:string)=>boolean) {
+  if (!getCacheMaxEntries()) return;
+  for (const tag of tags) {
+    for (const key of [cacheKey(itemKey,source,tag),legacyCacheKey(itemKey,source,tag)]) {
+      const value = prefGet(key);
+      if (typeof value === "string" && value.trim() && valid(value)) return value;
+    }
+  }
 }

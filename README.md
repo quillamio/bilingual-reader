@@ -6,7 +6,7 @@
 
 **Zotero段内中英对照翻译**
 
-在 Zotero 10 的 PDF 阅读模式中读取结构化段落，将英文原文与中文译文按段落连续显示，适合论文精读。Zotero 标记的图表区域加载失败时，会在滚动到附近后尝试从原 PDF 本地补绘。
+在 Zotero 10 和 11 的 PDF 阅读模式中读取结构化段落，将英文原文与中文译文按段落连续显示，适合论文精读。Zotero 标记的图表区域加载失败时，会在滚动到附近后尝试从原 PDF 本地补绘。
 
 > 本插件由 GPT 编写。
 
@@ -47,7 +47,7 @@
 
 ## 环境
 
-- Zotero 10.x
+- Zotero 10.x / 11.x
 - macOS 为主要测试平台
 - 默认引擎需要安装并启用 [Translate for Zotero](https://github.com/windingwind/zotero-pdf-translate)。内置 Google 和 Bing 可独立使用。
 
@@ -63,7 +63,7 @@
 
 ## 使用
 
-1. 在 Zotero 10 中打开英文 PDF。
+1. 在 Zotero 10 或 11 中打开英文 PDF。
 2. 点击阅读器顶部 **🀄**。
 3. 等待 Zotero 生成阅读模式结构化文本。
 4. 中文译文会显示在对应英文段落下方。

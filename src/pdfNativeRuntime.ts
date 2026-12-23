@@ -181,8 +181,17 @@ export async function snapshotPDFPage(
   contentWindow: any,
   scale = 1.25, exportTask?: PDFExportTask,
 ): Promise<string> {
-  const page = await withPDFOperationDeadline<any>("PDF.js 页面加载", PDF_DEADLINES.page,
+  const loaded = await withPDFOperationDeadline<any>("PDF.js 页面加载", PDF_DEADLINES.page,
     () => pdf.getPage(pageIndex + 1), undefined, exportTask);
+  // A promise from the viewer can resolve to an Xray without PDF.js methods.
+  // Limit the existing adapter to the active document and the requested page.
+  let page=loaded;
+  if (typeof loaded?.getViewport !== "function" &&
+      contentWindow?.PDFViewerApplication?.pdfDocument===pdf) {
+    const candidate=unwrapPDFObject(loaded);
+    if (candidate?.pageNumber===pageIndex+1 && typeof candidate.render==="function") page=candidate;
+  }
+  if (typeof page?.getViewport!=="function") throw new Error("阅读器未提供 PDF.js 页面接口");
   const viewport = page.getViewport(cloneForWindow({ scale }, contentWindow));
   // Keep canvas and PDF.js rendering context in the viewer's compartment
   // when possible. Firefox's Xray wrappers may reject a canvas context that
@@ -193,19 +202,20 @@ export async function snapshotPDFPage(
   const canvas = renderDocument.createElement("canvas") as HTMLCanvasElement;
   canvas.width = Math.max(1, Math.ceil(viewport.width));
   canvas.height = Math.max(1, Math.ceil(viewport.height));
-  const context = canvas.getContext("2d", { alpha: false }) as CanvasRenderingContext2D | null;
+  const context = canvas.getContext("2d") as CanvasRenderingContext2D | null;
   if (!context) throw new Error("无法为原始 PDF 页面创建 Canvas。");
   // Draw white background for JPEG export, including PDFs with transparent
   // backgrounds. The original page's vector/pixel Figure are both present.
   context.fillStyle = "white";
   context.fillRect(0, 0, canvas.width, canvas.height);
   try {
-    const task = page.render(cloneForWindow({
-      canvasContext: context, viewport, background: "rgb(255,255,255)",
-    }, contentWindow));
+    const options:any=cloneForWindow({background:"rgb(255,255,255)"},contentWindow);
+    options.canvasContext=context;
+    options.viewport=viewport;
+    const task = page.render(options);
     await withPDFOperationDeadline("PDF.js 页面渲染", PDF_DEADLINES.render,
       () => task.promise, () => task.cancel?.(), exportTask);
-    const image = canvas.toDataURL("image/jpeg", 0.83);
+    const image = await withPDFOperationDeadline("PDF 页面编码",PDF_DEADLINES.image,()=>canvas.toDataURL("image/jpeg", 0.9),undefined,exportTask);
     if (!image.startsWith("data:image/jpeg;base64,") || image.length < 64) {
       throw new Error("PDF.js 页面绘制结果无效。");
     }
@@ -224,8 +234,11 @@ export async function renderPDFRegion(reader: any, pageIndex: number, rect: numb
   const renderer = baseView?._pdfRenderer;
   if (typeof renderer?.renderRegionCrops !== "function") return "";
   const scope = baseView?._iframe?.ownerDocument?.defaultView || internal?._iframeWindow || reader?._iframeWindow;
-  const images = await withPDFOperationDeadline<any>("PDF.js 区域渲染", PDF_DEADLINES.render,
-    () => renderer.renderRegionCrops(pageIndex, cloneForWindow([rect], scope)), undefined, task);
+  let operation:any;
+  const images = await withPDFOperationDeadline<any>("PDF.js 区域渲染", PDF_DEADLINES.render, () => {
+    operation = renderer.renderRegionCrops(pageIndex,cloneForWindow([rect],scope));
+    return operation?.promise || operation;
+  }, () => operation?.cancel?.(),task);
   const png = images?.[0];
   return typeof png === "string" && png.startsWith("data:image/png;base64,") ? png : "";
 }
