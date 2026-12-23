@@ -11,6 +11,7 @@ export type PDFExportProgress = (label: string, done?: number, total?: number) =
 
 /** One task per reader. Import is a commit boundary, not a cancellable wait. */
 export class PDFExportTask extends CancellationToken {
+  trace?: import("./pdfDiagnostics").PDFTrace;
   private importing = false;
   private readonly onImport?: () => void;
 

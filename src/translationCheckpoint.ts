@@ -59,6 +59,7 @@ export class TranslationCheckpoint {
       const old = index === undefined ? undefined : entries[index];
       // Concurrent runs must not replace a completed paragraph with a late failure.
       if (!result && old?.state === "done") continue;
+      if (result && old?.state === "done" && old.text === result.text && old.tag === result.tag) continue;
       const entry: CheckpointEntry = { source, scope: this.scope, attempts: (old?.attempts || 0) + 1,
         state: result ? "done" : "failed", ...(result || {}) };
       if (index === undefined) {
