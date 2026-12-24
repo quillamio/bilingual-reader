@@ -35,7 +35,7 @@ describe("same-ID packaged upgrade in the disposable scaffold profile", function
       openTranslationCheckpoint(item.id, item.key, engine).record(text, { text: value, tag });
       const updated = await install(to);
       assert.equal(updated.id, old.id);
-      assert.equal(updated.version, "0.6.4");
+      assert.equal(updated.version, "0.7.0");
       assert.isTrue((await AddonManager.getAddonByID(updated.id)).isActive);
       assert.equal(getEngine(), engine);
       assert.equal(

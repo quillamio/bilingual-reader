@@ -138,7 +138,7 @@ export async function addPrintCJKFont(html: string, task?: PDFExportTask): Promi
   const chunks: string[]=[];
   for (let i=0;i<subset.font.length;i+=32768) chunks.push(String.fromCharCode(...subset.font.subarray(i,i+32768)));
   const data=Zotero.getMainWindow().btoa(chunks.join(""));
-  const css='<style>@font-face{font-family:BRPrintCJK;src:url(data:font/ttf;base64,'+data+') format("truetype");unicode-range:'+ranges+';font-display:block;}body,body *{font-family:BRPrintCJK,Arial,"PingFang SC","Microsoft YaHei",sans-serif !important;}</style>';
+  const css='<style>@font-face{font-family:BRPrintCJK;src:url(data:font/ttf;base64,'+data+') format("truetype");unicode-range:'+ranges+';font-display:block;}body,body *:not(.bilingual-reader-translation, p.zh){font-family:BRPrintCJK,Arial,"PingFang SC","Microsoft YaHei",sans-serif !important;}</style>';
   const policy=html.replace(/(<meta http-equiv="Content-Security-Policy" content=")([^"]*)(")/iu,
     (_,prefix,content,suffix)=>prefix+(/\bfont-src\b/u.test(content)?content:content+"; font-src data:")+suffix);
   if (!/<\/head>/iu.test(policy)) throw new Error("兼容打印 HTML 缺少 head。");

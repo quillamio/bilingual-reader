@@ -1,4 +1,4 @@
-/** Reader-only appearance; never affects translation requests or cache keys. */
+/** Reader and print appearance; never affects translation requests or cache keys. */
 export const APPEARANCE_PRESETS = ["quote", "plain", "highlight", "dashed", "underline", "card", "solid", "wavy", "muted", "thin", "rules"] as const;
 export const APPEARANCE_FONTS = ["inherit", "sans", "serif", "mono", "system", "pingfang", "yahei", "songti", "noto-sans", "noto-serif", "custom"] as const;
 export interface TranslationAppearance {
@@ -65,11 +65,18 @@ const fonts = {
   "noto-serif": '"Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", serif',
 
 };
-export function appearanceCSS(selector: string, value: unknown): string {
+export function printAppearanceCSS(selector: string): string {
+  return appearanceCSS(selector, getTranslationAppearance(), true);
+}
+export function appearanceCSS(selector: string, value: unknown, print = false): string {
   const v = normalizeAppearance(value);
   const tint = "color-mix(in srgb, " + v.background + " " + v.opacity + "%, transparent)";
   const font = v.font === "custom"
     ? (v.localFont ? '"' + v.localFont + '", ' : "") + fonts.sans : fonts[v.font];
+  // Prefer the selected face. Keep the embedded subset ahead of generic fallbacks.
+  const family = print
+    ? (font === "inherit" ? fonts.sans : font).replace(/, (sans-serif|serif|monospace)$/, ", BRPrintCJK, $1")
+    : font;
   const color = v.customColor ? v.color : v.preset === "muted"
     ? "color-mix(in srgb, CanvasText 78%, Canvas)" : "inherit";
   const decorations = {
@@ -88,7 +95,8 @@ export function appearanceCSS(selector: string, value: unknown): string {
   };
   return selector + "{box-sizing:border-box;white-space:pre-wrap;overflow-wrap:anywhere;" +
     "margin-block:" + v.before / 100 + "em " + v.after / 100 + "em;margin-inline:0;" +
-    "font-family:" + font + ";font-size:" + v.size + "%;line-height:" + v.lineHeight / 100 + ";" +
+    (print ? "print-color-adjust:exact;" : "") +
+    "font-family:" + family + ";font-size:" + v.size + "%;line-height:" + v.lineHeight / 100 + ";" +
     "color:" + color + ";font-weight:" + (v.bold ? "700" : "inherit") + ";" +
     "font-style:" + (v.italic ? "italic" : "inherit") + ";" + decorations[v.preset] + "}";
 }

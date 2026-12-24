@@ -53,3 +53,19 @@ test("custom local fonts, spacing and background are safe and backward compatibl
   assert.match(css, /#123456 40%/);
   assert.equal(normalizeAppearance({ localFont: 'Name";color:red' }).localFont, "");
 });
+
+test('stacked PDF follows current preferences on each export', async () => {
+  const { buildNativeBilingualHTML } = await import('../src/pdfNativeHtml.ts');
+  const prior = globalThis.Zotero;
+  try {
+    for (const preset of APPEARANCE_PRESETS) {
+      const prefs = { preset, font: 'custom', localFont: 'Songti SC', size: 125, bold: true, italic: true, customColor: true, color: '#123456' };
+      globalThis.Zotero = { Prefs: { get: () => JSON.stringify(prefs) } };
+      const html = buildNativeBilingualHTML([], 'Test', 'pdfjs');
+      assert.ok(html.includes(appearanceCSS('p.zh', prefs, true)));
+      assert.match(html, /font-family:"Songti SC".*BRPrintCJK, sans-serif;font-size:125%/);
+      assert.match(html, /color:#123456;font-weight:700;font-style:italic/);
+      if (preset === 'plain') assert.doesNotMatch(html, /border-left|border-inline-start/);
+    }
+  } finally { globalThis.Zotero = prior; }
+});

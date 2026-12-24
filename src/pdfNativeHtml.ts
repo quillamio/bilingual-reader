@@ -1,3 +1,4 @@
+import { printAppearanceCSS } from "./translationAppearance.ts";
 import type { NativeBlock, NativeParser } from "./pdfNativeModel";
 import { isScientificPreserveOnly } from "./scientificText.ts";
 
@@ -36,7 +37,7 @@ export function buildNativeBilingualHTML(
     ".unit{break-inside:auto;page-break-inside:auto;margin:0 0 3mm}",
     "h3.en{font-size:11pt;margin:0;break-after:avoid-page}",
     "p.en{margin:0 0 1mm;overflow-wrap:anywhere}",
-    "p.zh{margin:0 0 2.5mm;padding:0 0 0 2.5mm;color:#222;border-left:2pt solid #c7354a;white-space:pre-wrap;overflow-wrap:anywhere}",
+    printAppearanceCSS("p.zh"),
     "p{orphans:2;widows:2;break-inside:auto}",
     ".empty{color:#777}",
   ].join("\n");

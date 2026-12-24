@@ -1,3 +1,4 @@
+import { printAppearanceCSS } from "./translationAppearance.ts";
 import { PDFTrace } from "./pdfDiagnostics";
 import { indexed } from "./pdfDOM.ts";
 import { recordDiagnostic } from "./taskDiagnostics";
@@ -222,7 +223,7 @@ export function buildExportHTML(
     clip: auto !important;
     clip-path: none !important;
   }
-  #sdt-content :is(p, li, blockquote, aside, figcaption) {
+  #sdt-content :is(p, li, blockquote, aside, figcaption):not(.${TRANSLATION_CLASS}) {
     text-indent: 0 !important;
     white-space: normal !important;
   }
@@ -276,21 +277,7 @@ export function buildExportHTML(
     color: inherit;
     text-decoration: none;
   }
-  .${TRANSLATION_CLASS} {
-    white-space: pre-wrap !important;
-    overflow-wrap: anywhere !important;
-    margin: 0.18em 0 0.7em !important;
-    padding: 0.12em 0 0.12em 0.78em !important;
-    border-left: 2.2pt solid #c7354a !important;
-    color: #222 !important;
-    background: transparent !important;
-    font-size: 10.2pt !important;
-    line-height: 1.58 !important;
-    break-inside: auto !important;
-    page-break-inside: auto !important;
-    orphans: 2;
-    widows: 2;
-  }
+  ${printAppearanceCSS("#sdt-content ." + TRANSLATION_CLASS)}
   .${TRANSLATION_CLASS}[data-state="done"]::before {
     content: "";
   }
